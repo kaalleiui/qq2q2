@@ -3,10 +3,12 @@ import { BuildCatalogChoice } from './lightingPresets';
 export type ModularCategoryId =
   | 'materials'
   | 'houseParts'
+  | 'furniture'
   | 'forestRocks'
   | 'plantsGrowth'
   | 'gardenWater'
-  | 'villageProps';
+  | 'villageProps'
+  | 'prefabs';
 
 export interface ModularCategoryMeta {
   id: ModularCategoryId;
@@ -16,10 +18,12 @@ export interface ModularCategoryMeta {
 export const MODULAR_CATEGORIES: ModularCategoryMeta[] = [
   { id: 'materials', label: 'Materials' },
   { id: 'houseParts', label: 'House Parts' },
+  { id: 'furniture', label: 'Furniture' },
   { id: 'forestRocks', label: 'Forest & Rocks' },
   { id: 'plantsGrowth', label: 'Plants & Growth' },
   { id: 'gardenWater', label: 'Garden & Water' },
   { id: 'villageProps', label: 'Village Props' },
+  { id: 'prefabs', label: 'Prefabs' },
 ];
 
 export interface WallOpening {
@@ -53,6 +57,10 @@ export type ModularAssetId =
   | 'arched_window'
   | 'carve_window'
   | 'roof_slope'
+  | 'gable_wall'
+  | 'roof_peak'
+  | 'roof_eave'
+  | 'brick_chimney'
   | 'wooden_stairs'
   | 'full_tavern'
   | 'full_windmill'
@@ -60,6 +68,13 @@ export type ModularAssetId =
   | 'full_bakery'
   | 'full_lighthouse'
   | 'full_bridge'
+  // Interior & Cozy Furniture
+  | 'cozy_bed'
+  | 'oak_table'
+  | 'wood_chair'
+  | 'bookshelf'
+  | 'fireplace_hearth'
+  | 'woven_rug'
   // Mossy Rocks & Forest Nature
   | 'mossy_boulder'
   | 'crag_spire'
@@ -82,9 +97,15 @@ export type ModularAssetId =
   | 'flower_pot'
   | 'wooden_trellis'
   | 'water_channel'
+  | 'waterfall_ledge'
+  | 'wooden_dock'
+  | 'wooden_rowboat'
   // Village Storytelling Props
   | 'picket_fence'
   | 'timber_fence'
+  | 'garden_hedge'
+  | 'stone_path_tile'
+  | 'glowing_lantern'
   | 'wooden_crate'
   | 'oak_barrel'
   | 'campfire'
@@ -104,6 +125,9 @@ export interface ModularAssetDef {
   canStackOn: boolean;
   solidCollider: boolean;
   canCarve?: boolean;
+  dragDraw?: boolean;
+  isRoofSnap?: boolean;
+  emitsWarmLight?: boolean;
   carveKind?: 'window' | 'door';
   carveWidth?: number;
   carveHeight?: number;
@@ -209,6 +233,7 @@ export const MODULAR_ASSETS: ModularAssetDef[] = [
     canStackOn: true,
     solidCollider: true,
     canCarve: true,
+    dragDraw: true,
     swatchHex: '#ece2cf',
   },
   {
@@ -223,6 +248,7 @@ export const MODULAR_ASSETS: ModularAssetDef[] = [
     canStackOn: true,
     solidCollider: true,
     canCarve: true,
+    dragDraw: true,
     swatchHex: '#8f949f',
   },
   {
@@ -237,6 +263,7 @@ export const MODULAR_ASSETS: ModularAssetDef[] = [
     canStackOn: true,
     solidCollider: true,
     canCarve: true,
+    dragDraw: true,
     swatchHex: '#bf5e46',
   },
   {
@@ -250,6 +277,7 @@ export const MODULAR_ASSETS: ModularAssetDef[] = [
     stackTopOffset: 0.16,
     canStackOn: true,
     solidCollider: false,
+    dragDraw: true,
     swatchHex: '#bd8a55',
   },
   {
@@ -263,6 +291,7 @@ export const MODULAR_ASSETS: ModularAssetDef[] = [
     stackTopOffset: 0.16,
     canStackOn: true,
     solidCollider: false,
+    dragDraw: true,
     swatchHex: '#949aa3',
   },
   {
@@ -341,7 +370,64 @@ export const MODULAR_ASSETS: ModularAssetDef[] = [
     stackTopOffset: 1.15,
     canStackOn: true,
     solidCollider: false,
+    isRoofSnap: true,
     swatchHex: '#9e535f',
+  },
+  {
+    id: 'gable_wall',
+    label: 'Gable Wall',
+    category: 'houseParts',
+    kind: 'prop',
+    width: 2.0,
+    height: 1.3,
+    depth: 0.3,
+    stackTopOffset: 0.9,
+    canStackOn: true,
+    solidCollider: true,
+    isRoofSnap: true,
+    swatchHex: '#ede4d3',
+  },
+  {
+    id: 'roof_peak',
+    label: 'Roof Peak',
+    category: 'houseParts',
+    kind: 'prop',
+    width: 2.4,
+    height: 1.35,
+    depth: 2.4,
+    stackTopOffset: 1.35,
+    canStackOn: true,
+    solidCollider: false,
+    isRoofSnap: true,
+    swatchHex: '#a3525b',
+  },
+  {
+    id: 'roof_eave',
+    label: 'Roof Eave',
+    category: 'houseParts',
+    kind: 'prop',
+    width: 2.2,
+    height: 0.52,
+    depth: 0.85,
+    stackTopOffset: 0.52,
+    canStackOn: false,
+    solidCollider: false,
+    isRoofSnap: true,
+    swatchHex: '#8d4851',
+  },
+  {
+    id: 'brick_chimney',
+    label: 'Chimney',
+    category: 'houseParts',
+    kind: 'prop',
+    width: 0.72,
+    height: 1.75,
+    depth: 0.72,
+    stackTopOffset: 1.75,
+    canStackOn: false,
+    solidCollider: true,
+    isRoofSnap: true,
+    swatchHex: '#b85a43',
   },
   {
     id: 'wooden_stairs',
@@ -439,6 +525,88 @@ export const MODULAR_ASSETS: ModularAssetDef[] = [
     canStackOn: false,
     solidCollider: false,
     swatchHex: '#8d92a0',
+  },
+
+  // --- 2b. INTERIOR & COZY FURNITURE ---
+  {
+    id: 'cozy_bed',
+    label: 'Cozy Bed',
+    category: 'furniture',
+    kind: 'prop',
+    width: 1.25,
+    height: 0.85,
+    depth: 2.05,
+    stackTopOffset: 0.56,
+    canStackOn: false,
+    solidCollider: true,
+    swatchHex: '#cf6f68',
+  },
+  {
+    id: 'oak_table',
+    label: 'Oak Table',
+    category: 'furniture',
+    kind: 'prop',
+    width: 1.65,
+    height: 0.78,
+    depth: 1.0,
+    stackTopOffset: 0.78,
+    canStackOn: true,
+    solidCollider: true,
+    swatchHex: '#a36c3e',
+  },
+  {
+    id: 'wood_chair',
+    label: 'Wood Chair',
+    category: 'furniture',
+    kind: 'prop',
+    width: 0.58,
+    height: 0.96,
+    depth: 0.58,
+    stackTopOffset: 0.48,
+    canStackOn: false,
+    solidCollider: true,
+    swatchHex: '#bc8652',
+  },
+  {
+    id: 'bookshelf',
+    label: 'Bookshelf',
+    category: 'furniture',
+    kind: 'prop',
+    width: 1.35,
+    height: 1.92,
+    depth: 0.46,
+    stackTopOffset: 1.92,
+    canStackOn: true,
+    solidCollider: true,
+    swatchHex: '#7d4e2d',
+  },
+  {
+    id: 'fireplace_hearth',
+    label: 'Fireplace',
+    category: 'furniture',
+    kind: 'prop',
+    width: 1.5,
+    height: 1.65,
+    depth: 0.82,
+    stackTopOffset: 1.65,
+    canStackOn: true,
+    solidCollider: true,
+    isAnimatedFire: true,
+    emitsWarmLight: true,
+    swatchHex: '#d97736',
+  },
+  {
+    id: 'woven_rug',
+    label: 'Woven Rug',
+    category: 'furniture',
+    kind: 'prop',
+    width: 1.8,
+    height: 0.04,
+    depth: 1.25,
+    stackTopOffset: 0.04,
+    canStackOn: true,
+    solidCollider: false,
+    swatchHex: '#c95c54',
   },
 
   // --- 3. MOSSY ROCKS & FOREST NATURE ---
@@ -705,7 +873,48 @@ export const MODULAR_ASSETS: ModularAssetDef[] = [
     stackTopOffset: 0.48,
     canStackOn: true,
     solidCollider: false,
+    dragDraw: true,
     swatchHex: '#3ec7bc',
+  },
+  {
+    id: 'waterfall_ledge',
+    label: 'Waterfall',
+    category: 'gardenWater',
+    kind: 'prop',
+    width: 2.2,
+    height: 2.8,
+    depth: 1.4,
+    stackTopOffset: 2.5,
+    canStackOn: false,
+    solidCollider: true,
+    swatchHex: '#38bdf8',
+  },
+  {
+    id: 'wooden_dock',
+    label: 'Wood Dock',
+    category: 'gardenWater',
+    kind: 'prop',
+    width: 2.0,
+    height: 0.42,
+    depth: 2.6,
+    stackTopOffset: 0.42,
+    canStackOn: true,
+    solidCollider: false,
+    dragDraw: true,
+    swatchHex: '#9c6e42',
+  },
+  {
+    id: 'wooden_rowboat',
+    label: 'Rowboat',
+    category: 'gardenWater',
+    kind: 'prop',
+    width: 1.15,
+    height: 0.62,
+    depth: 2.45,
+    stackTopOffset: 0.25,
+    canStackOn: false,
+    solidCollider: false,
+    swatchHex: '#8d5935',
   },
 
   // --- 6. VILLAGE STORYTELLING PROPS ---
@@ -720,6 +929,7 @@ export const MODULAR_ASSETS: ModularAssetDef[] = [
     stackTopOffset: 0,
     canStackOn: false,
     solidCollider: true,
+    dragDraw: true,
     swatchHex: '#e6decb',
   },
   {
@@ -733,7 +943,51 @@ export const MODULAR_ASSETS: ModularAssetDef[] = [
     stackTopOffset: 0,
     canStackOn: false,
     solidCollider: true,
+    dragDraw: true,
     swatchHex: '#8a5934',
+  },
+  {
+    id: 'garden_hedge',
+    label: 'Garden Hedge',
+    category: 'villageProps',
+    kind: 'prop',
+    width: 2.0,
+    height: 1.05,
+    depth: 0.78,
+    stackTopOffset: 1.05,
+    canStackOn: false,
+    solidCollider: true,
+    dragDraw: true,
+    swaysInWind: true,
+    swatchHex: '#4f8f41',
+  },
+  {
+    id: 'stone_path_tile',
+    label: 'Stone Path',
+    category: 'villageProps',
+    kind: 'prop',
+    width: 1.5,
+    height: 0.08,
+    depth: 1.5,
+    stackTopOffset: 0.08,
+    canStackOn: true,
+    solidCollider: false,
+    dragDraw: true,
+    swatchHex: '#b2afa6',
+  },
+  {
+    id: 'glowing_lantern',
+    label: 'Lantern Post',
+    category: 'villageProps',
+    kind: 'prop',
+    width: 0.56,
+    height: 2.35,
+    depth: 0.56,
+    stackTopOffset: 0,
+    canStackOn: false,
+    solidCollider: true,
+    emitsWarmLight: true,
+    swatchHex: '#fbbf24',
   },
   {
     id: 'wooden_crate',

@@ -1,9 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  BookmarkPlus,
   Camera,
   ChevronDown,
   ChevronUp,
   Compass,
+  Copy,
   Download,
   Droplets,
   Eraser,
@@ -16,7 +18,11 @@ import {
   Home,
   Menu,
   Minus,
+  MousePointer2,
   Orbit,
+  Pause,
+  Pipette,
+  Play,
   Plus,
   Redo2,
   RotateCcw,
@@ -39,13 +45,18 @@ import {
   CAMERA_PRESETS,
   CameraPresetId,
   DEFAULT_SHADER_SETTINGS,
+  formatTimeOfDay,
   InteractionTool,
   LIGHTING_PRESETS,
   LightingMood,
+  MOOD_DEFAULT_HOURS,
   NavigationMode,
+  SEASON_PRESETS,
+  SeasonId,
   ShaderDebugMode,
   ShaderSettings,
 } from '../scene/lightingPresets';
+import { SavedPrefab } from '../scene/builderHelpers';
 import {
   getAssetsByCategory,
   MAX_PROP_SCALE,
@@ -62,6 +73,13 @@ type DockTab = 'tools' | 'saves' | 'atmosphere' | 'shader' | 'camera';
 
 interface ShowcaseHudProps {
   mood: LightingMood;
+  season: SeasonId;
+  timeOfDay: number | null;
+  growthStage: number;
+  growthPlaying: boolean;
+  prefabs: SavedPrefab[];
+  selectedPrefabId: string | null;
+  selectedPropCount: number;
   cameraPreset: CameraPresetId;
   navigationMode: NavigationMode;
   tool: InteractionTool;
@@ -97,6 +115,19 @@ interface ShowcaseHudProps {
   showShortsFrame: boolean;
   showSafeZones: boolean;
   onMoodChange: (mood: LightingMood) => void;
+  onSeasonChange: (season: SeasonId) => void;
+  onTimeOfDayChange: (hour: number | null) => void;
+  onGrowthStageChange: (stage: number) => void;
+  onToggleGrowthPlay: () => void;
+  onSelectPrefab: (id: string | null) => void;
+  onDeletePrefab: (id: string) => void;
+  onSavePrefab: (name: string) => boolean;
+  onDuplicateSelection: () => void;
+  onDeleteSelection: () => void;
+  onRotateSelection: (dir: -1 | 1) => void;
+  onScaleSelection: (delta: number) => void;
+  onEyedropSelection: () => void;
+  onClearSelection: () => void;
   onCameraPresetChange: (preset: CameraPresetId) => void;
   onNavigationModeChange: (mode: NavigationMode) => void;
   onToolChange: (tool: InteractionTool) => void;
@@ -158,8 +189,22 @@ const SHADER_PASSES: Array<{ id: ShaderDebugMode; label: string }> = [
   { id: 'normals', label: 'Normals' },
 ];
 
+const SEASON_LIST: Array<{ id: SeasonId; label: string; dotHex: string }> = [
+  { id: 'spring', label: 'Sakura', dotHex: '#f5b8c9' },
+  { id: 'summer', label: 'Summer', dotHex: '#92d65a' },
+  { id: 'autumn', label: 'Autumn', dotHex: '#e89648' },
+  { id: 'winter', label: 'Winter', dotHex: '#cfe4f5' },
+];
+
 export const ShowcaseHud: React.FC<ShowcaseHudProps> = ({
   mood,
+  season,
+  timeOfDay,
+  growthStage,
+  growthPlaying,
+  prefabs,
+  selectedPrefabId,
+  selectedPropCount,
   cameraPreset,
   navigationMode,
   tool,
@@ -195,6 +240,19 @@ export const ShowcaseHud: React.FC<ShowcaseHudProps> = ({
   showShortsFrame,
   showSafeZones,
   onMoodChange,
+  onSeasonChange,
+  onTimeOfDayChange,
+  onGrowthStageChange,
+  onToggleGrowthPlay,
+  onSelectPrefab,
+  onDeletePrefab,
+  onSavePrefab,
+  onDuplicateSelection,
+  onDeleteSelection,
+  onRotateSelection,
+  onScaleSelection,
+  onEyedropSelection,
+  onClearSelection,
   onCameraPresetChange,
   onNavigationModeChange,
   onToolChange,
@@ -245,11 +303,12 @@ export const ShowcaseHud: React.FC<ShowcaseHudProps> = ({
   const isBridgeSelected = selectedAssetId === 'full_bridge' || buildChoice === 'bridge';
   const [confirmLoadId, setConfirmLoadId] = useState<string | null>(null);
   const [confirmReset, setConfirmReset] = useState<boolean>(false);
+  const [prefabName, setPrefabName] = useState<string>('');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Focus the Tools strip automatically whenever the user picks Sculpt / Build / Remove
+  // Focus the Tools strip automatically whenever the user picks Select / Sculpt / Build / Remove
   useEffect(() => {
-    if (tool === 'sculpt' || tool === 'build' || tool === 'remove') {
+    if (tool === 'select' || tool === 'sculpt' || tool === 'build' || tool === 'remove') {
       setActiveTab('tools');
     }
   }, [tool]);
@@ -278,7 +337,16 @@ export const ShowcaseHud: React.FC<ShowcaseHudProps> = ({
       }
       return 'Left-drag to sculpt terrain · Right-drag to orbit';
     }
+    if (tool === 'select') {
+      return selectedPropCount > 0
+        ? `${selectedPropCount} selected · Drag to move · D duplicate · I eyedrop · Del delete`
+        : 'Click prop to select · Shift+click multi · Drag empty ground to box-select';
+    }
     if (tool === 'build') {
+      if (selectedPrefabId) {
+        const pf = prefabs.find((p) => p.id === selectedPrefabId);
+        return `Stamping prefab "${pf?.name ?? 'Prefab'}" · Click to place · Q/E rotate`;
+      }
       if (isBridgeSelected) {
         return bridgeAnchorActive
           ? 'Click opposite bank (5–22m) to finish Stone Bridge · Right-click to cancel'
@@ -296,6 +364,9 @@ export const ShowcaseHud: React.FC<ShowcaseHudProps> = ({
       if (selectedAssetId === 'wooden_door') {
         return 'Click a wall to carve & mount a hinged door, or place standalone';
       }
+      if (activeAsset?.dragDraw) {
+        return 'Click to place or drag to paint a continuous line · Q/E rotate · G snap';
+      }
       return 'Click to place or stack · G snap grid · Q/E rotate · [ / ] scale';
     }
     if (tool === 'remove') {
@@ -305,6 +376,14 @@ export const ShowcaseHud: React.FC<ShowcaseHudProps> = ({
       ? 'WASD walk · Shift sprint · Drag orbit · Scroll zoom'
       : 'Drag to orbit · Scroll to zoom · Switch to 3rd POV to walk';
   })();
+
+  const handleSavePrefabSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const ok = onSavePrefab(prefabName.trim() || `Prefab ${prefabs.length + 1}`);
+    if (ok) {
+      setPrefabName('');
+    }
+  };
 
   const handleSelectTool = (nextTool: InteractionTool) => {
     onToolChange(nextTool);
@@ -387,7 +466,11 @@ export const ShowcaseHud: React.FC<ShowcaseHudProps> = ({
             <span aria-hidden="true" className="mx-1.5 text-white/70">
               ·
             </span>
-            {LIGHTING_PRESETS[mood].label}
+            {SEASON_PRESETS[season].label}
+            <span aria-hidden="true" className="mx-1.5 text-white/70">
+              ·
+            </span>
+            {timeOfDay !== null ? formatTimeOfDay(timeOfDay) : LIGHTING_PRESETS[mood].label}
             <span aria-hidden="true" className="mx-1.5 text-white/70">
               ·
             </span>
@@ -490,14 +573,14 @@ export const ShowcaseHud: React.FC<ShowcaseHudProps> = ({
 
         <section
           aria-label="Environment Controls"
-          className={`pointer-events-auto w-full max-w-[min(1180px,96vw)] overflow-hidden rounded-2xl border border-white/14 bg-[#121226]/94 text-slate-100 shadow-2xl transition-all duration-200 ${
+          className={`pointer-events-auto w-full max-w-[min(1280px,96vw)] overflow-hidden rounded-2xl border border-white/14 bg-[#121226]/94 text-slate-100 shadow-2xl transition-all duration-200 ${
             collapsed
               ? 'pointer-events-none max-h-0 translate-y-4 border-transparent opacity-0'
               : 'max-h-[460px] translate-y-0 opacity-100'
           }`}
         >
           {/* Row 1: Lighting Moods + Primary Tools + Orbit/Walk + Section Tabs + Sound */}
-          <div className="flex flex-wrap items-center justify-between gap-1.5 border-b border-white/10 px-3 py-2 xl:flex-nowrap sm:px-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-1 border-b border-white/10 px-2.5 py-2 xl:flex-nowrap sm:px-3">
             {/* Lighting Mood Segmented Control */}
             <div
               role="group"
@@ -524,7 +607,7 @@ export const ShowcaseHud: React.FC<ShowcaseHudProps> = ({
               })}
             </div>
 
-            {/* Interactive Tool Switcher: Explore / Sculpt / Build / Remove */}
+            {/* Interactive Tool Switcher: Explore / Select / Sculpt / Build / Remove */}
             <div
               role="group"
               aria-label="Interaction Tool"
@@ -543,6 +626,20 @@ export const ShowcaseHud: React.FC<ShowcaseHudProps> = ({
               >
                 <Compass className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>Explore</span>
+              </button>
+              <button
+                type="button"
+                aria-label="Select Tool"
+                aria-pressed={tool === 'select'}
+                onClick={() => handleSelectTool('select')}
+                className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-sky-300 ${
+                  tool === 'select'
+                    ? 'bg-violet-400 text-slate-950 shadow-sm'
+                    : 'text-slate-300 hover:bg-white/10 hover:text-white'
+                }`}
+              >
+                <MousePointer2 className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Select</span>
               </button>
               <button
                 type="button"
@@ -730,6 +827,137 @@ export const ShowcaseHud: React.FC<ShowcaseHudProps> = ({
 
           {/* Row 2: Contextual Tool Options / Saves / Sky / Shader / Views */}
           <div className="px-3.5 py-2.5 sm:px-4">
+            {activeTab === 'tools' && tool === 'select' && (
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="font-mono-tabular rounded-lg bg-violet-400/20 px-2 py-1 text-[11px] font-semibold text-violet-100 whitespace-nowrap shrink-0">
+                    {selectedPropCount} selected
+                  </span>
+                  <button
+                    type="button"
+                    onClick={onDuplicateSelection}
+                    disabled={selectedPropCount === 0}
+                    aria-label="Duplicate selected props"
+                    title="Duplicate (D)"
+                    className="inline-flex items-center gap-1 rounded-xl border border-white/12 bg-white/[0.06] px-2 py-1 text-xs font-medium text-slate-200 hover:bg-white/14 disabled:opacity-40 whitespace-nowrap shrink-0"
+                  >
+                    <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Duplicate</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onEyedropSelection}
+                    disabled={selectedPropCount === 0}
+                    aria-label="Eyedrop selected prop"
+                    title="Eyedrop (I)"
+                    className="inline-flex items-center gap-1 rounded-xl border border-white/12 bg-white/[0.06] px-2 py-1 text-xs font-medium text-slate-200 hover:bg-white/14 disabled:opacity-40 whitespace-nowrap shrink-0"
+                  >
+                    <Pipette className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Eyedrop</span>
+                  </button>
+                  <div className="flex items-center gap-0.5 rounded-xl bg-white/[0.06] p-0.5">
+                    <button
+                      type="button"
+                      onClick={() => onRotateSelection(-1)}
+                      disabled={selectedPropCount === 0}
+                      aria-label="Rotate selection left"
+                      className="rounded-lg p-1 text-slate-200 hover:bg-white/12 disabled:opacity-35"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onRotateSelection(1)}
+                      disabled={selectedPropCount === 0}
+                      aria-label="Rotate selection right"
+                      className="rounded-lg p-1 text-slate-200 hover:bg-white/12 disabled:opacity-35"
+                    >
+                      <RotateCw className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                  </div>
+                  <div className="flex items-center gap-0.5 rounded-xl bg-white/[0.06] p-0.5">
+                    <button
+                      type="button"
+                      onClick={() => onScaleSelection(-0.1)}
+                      disabled={selectedPropCount === 0}
+                      aria-label="Shrink selection"
+                      className="rounded-lg p-1 text-slate-200 hover:bg-white/12 disabled:opacity-35"
+                    >
+                      <Minus className="h-3 w-3" aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onScaleSelection(0.1)}
+                      disabled={selectedPropCount === 0}
+                      aria-label="Enlarge selection"
+                      className="rounded-lg p-1 text-slate-200 hover:bg-white/12 disabled:opacity-35"
+                    >
+                      <Plus className="h-3 w-3" aria-hidden="true" />
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={onDeleteSelection}
+                    disabled={selectedPropCount === 0}
+                    aria-label="Delete selected props"
+                    title="Delete (Del)"
+                    className="inline-flex items-center gap-1 rounded-xl border border-rose-400/30 bg-rose-500/15 px-2 py-1 text-xs font-medium text-rose-100 hover:bg-rose-500/25 disabled:opacity-40 whitespace-nowrap shrink-0"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Delete</span>
+                  </button>
+                  {selectedPropCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={onClearSelection}
+                      className="rounded-xl border border-white/10 px-2 py-1 text-xs text-slate-300 hover:text-white whitespace-nowrap shrink-0"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+
+                <form onSubmit={handleSavePrefabSubmit} className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    aria-label="Prefab name"
+                    maxLength={32}
+                    value={prefabName}
+                    onChange={(e) => setPrefabName(e.target.value)}
+                    disabled={selectedPropCount === 0}
+                    placeholder="Prefab name..."
+                    className="w-32 rounded-lg border border-white/15 bg-white/[0.07] px-2 py-1 text-xs text-white placeholder:text-slate-400 focus:border-violet-300 focus:outline-none disabled:opacity-40"
+                  />
+                  <button
+                    type="submit"
+                    disabled={selectedPropCount === 0}
+                    className="inline-flex items-center gap-1 rounded-xl bg-violet-400 px-2.5 py-1 text-xs font-semibold text-slate-950 hover:bg-violet-300 disabled:opacity-40 whitespace-nowrap shrink-0"
+                  >
+                    <BookmarkPlus className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Save Prefab</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onUndo}
+                    disabled={!canUndo}
+                    aria-label="Undo"
+                    className="inline-flex items-center rounded-xl border border-white/12 bg-white/[0.06] p-1.5 text-slate-200 hover:bg-white/14 disabled:opacity-40 shrink-0"
+                  >
+                    <Undo2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onRedo}
+                    disabled={!canRedo}
+                    aria-label="Redo"
+                    className="inline-flex items-center rounded-xl border border-white/12 bg-white/[0.06] p-1.5 text-slate-200 hover:bg-white/14 disabled:opacity-40 shrink-0"
+                  >
+                    <Redo2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                </form>
+              </div>
+            )}
+
             {activeTab === 'tools' && tool === 'sculpt' && (
               <div className="flex flex-wrap items-center justify-between gap-2.5">
                 <div
@@ -1003,49 +1231,107 @@ export const ShowcaseHud: React.FC<ShowcaseHudProps> = ({
                   </div>
                 </div>
 
-                {/* Horizontal Asset Palette Strip */}
-                <div
-                  role="group"
-                  aria-label={`${MODULAR_CATEGORIES.find((c) => c.id === selectedCategory)?.label ?? 'Modular'} Assets`}
-                  className="flex items-center gap-1.5 overflow-x-auto pb-0.5"
-                >
-                  {categoryAssets.map((asset) => {
-                    const isSelected = selectedAssetId === asset.id;
-                    return (
-                      <button
-                        key={asset.id}
-                        type="button"
-                        aria-pressed={isSelected}
-                        onClick={() => onSelectAsset(asset.id)}
-                        className={`inline-flex items-center gap-2 rounded-xl border px-2.5 py-1.5 text-left transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-sky-300 ${
-                          isSelected
-                            ? 'border-emerald-300/70 bg-emerald-400/20 text-white'
-                            : 'border-white/10 bg-white/[0.04] text-slate-200 hover:bg-white/10 hover:text-white'
-                        }`}
-                      >
-                        <span
-                          aria-hidden="true"
-                          className="h-3 w-3 rounded-[4px] border border-white/25 shrink-0"
-                          style={{ backgroundColor: asset.swatchHex }}
-                        />
-                        <span className="flex flex-col leading-tight">
-                          <span className="text-[11px] font-medium">{asset.label}</span>
-                          {asset.stageTag && (
-                            <span className="text-[9px] text-slate-400">{asset.stageTag}</span>
-                          )}
-                        </span>
-                      </button>
-                    );
-                  })}
-                  {activeAsset?.canStackOn && (
-                    <span className="ml-1 pl-2 border-l border-white/10 text-[10px] text-slate-400 whitespace-nowrap shrink-0">
-                      Stackable surface
+                {/* Horizontal Asset Palette Strip (or Saved Prefabs Library) */}
+                {selectedCategory === 'prefabs' ? (
+                  <div
+                    role="group"
+                    aria-label="Saved Prefabs"
+                    className="flex items-center gap-1.5 overflow-x-auto pb-0.5"
+                  >
+                    {prefabs.length === 0 ? (
+                      <span className="py-1 text-xs text-slate-400">
+                        No saved prefabs yet. Switch to Select mode, drag a box around props, and
+                        click Save Prefab.
+                      </span>
+                    ) : (
+                      prefabs.map((pf) => {
+                        const isActive = selectedPrefabId === pf.id;
+                        return (
+                          <div
+                            key={pf.id}
+                            className={`inline-flex items-center gap-1 rounded-xl border px-2 py-1 shrink-0 ${
+                              isActive
+                                ? 'border-violet-300/80 bg-violet-400/25 text-white'
+                                : 'border-white/10 bg-white/[0.04] text-slate-200'
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              aria-pressed={isActive}
+                              onClick={() => onSelectPrefab(isActive ? null : pf.id)}
+                              className="inline-flex items-center gap-1.5 text-left whitespace-nowrap focus-visible:outline-2 focus-visible:outline-sky-300"
+                            >
+                              <BookmarkPlus className="h-3.5 w-3.5 text-violet-200" aria-hidden="true" />
+                              <span className="text-[11px] font-medium">{pf.name}</span>
+                              <span className="font-mono-tabular text-[10px] text-slate-400">
+                                ({pf.parts.length})
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onDeletePrefab(pf.id)}
+                              aria-label={`Delete prefab ${pf.name}`}
+                              className="ml-0.5 rounded p-0.5 text-slate-400 hover:text-rose-300"
+                            >
+                              <Trash2 className="h-3 w-3" aria-hidden="true" />
+                            </button>
+                          </div>
+                        );
+                      })
+                    )}
+                    <span className="ml-auto pl-2 font-mono-tabular text-[11px] text-slate-400 whitespace-nowrap shrink-0">
+                      {prefabs.length} prefabs
                     </span>
-                  )}
-                  <span className="ml-auto pl-2 font-mono-tabular text-[11px] text-slate-400 whitespace-nowrap shrink-0">
-                    {propCount} props · {houseCount}b
-                  </span>
-                </div>
+                  </div>
+                ) : (
+                  <div
+                    role="group"
+                    aria-label={`${MODULAR_CATEGORIES.find((c) => c.id === selectedCategory)?.label ?? 'Modular'} Assets`}
+                    className="flex items-center gap-1.5 overflow-x-auto pb-0.5"
+                  >
+                    {categoryAssets.map((asset) => {
+                      const isSelected = !selectedPrefabId && selectedAssetId === asset.id;
+                      return (
+                        <button
+                          key={asset.id}
+                          type="button"
+                          aria-pressed={isSelected}
+                          onClick={() => onSelectAsset(asset.id)}
+                          className={`inline-flex items-center gap-2 rounded-xl border px-2.5 py-1.5 text-left transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-sky-300 ${
+                            isSelected
+                              ? 'border-emerald-300/70 bg-emerald-400/20 text-white'
+                              : 'border-white/10 bg-white/[0.04] text-slate-200 hover:bg-white/10 hover:text-white'
+                          }`}
+                        >
+                          <span
+                            aria-hidden="true"
+                            className="h-3 w-3 rounded-[4px] border border-white/25 shrink-0"
+                            style={{ backgroundColor: asset.swatchHex }}
+                          />
+                          <span className="flex flex-col leading-tight">
+                            <span className="text-[11px] font-medium">{asset.label}</span>
+                            {asset.stageTag && (
+                              <span className="text-[9px] text-slate-400">{asset.stageTag}</span>
+                            )}
+                          </span>
+                        </button>
+                      );
+                    })}
+                    {activeAsset?.dragDraw && (
+                      <span className="ml-1 pl-2 border-l border-white/10 text-[10px] text-emerald-300/90 whitespace-nowrap shrink-0">
+                        Drag line
+                      </span>
+                    )}
+                    {activeAsset?.canStackOn && (
+                      <span className="ml-1 pl-2 border-l border-white/10 text-[10px] text-slate-400 whitespace-nowrap shrink-0">
+                        Stackable surface
+                      </span>
+                    )}
+                    <span className="ml-auto pl-2 font-mono-tabular text-[11px] text-slate-400 whitespace-nowrap shrink-0">
+                      {propCount} props · {houseCount}b
+                    </span>
+                  </div>
+                )}
               </div>
             )}
 
@@ -1226,42 +1512,135 @@ export const ShowcaseHud: React.FC<ShowcaseHudProps> = ({
             )}
 
             {activeTab === 'atmosphere' && (
-              <div className="grid grid-cols-1 items-center gap-3 sm:grid-cols-2">
-                <label className="flex flex-col gap-1.5">
-                  <div className="flex items-center justify-between text-xs text-slate-300">
-                    <span>Sun Elevation</span>
-                    <span className="font-mono-tabular text-slate-100">
-                      {Math.round(sunElevation)}°
-                    </span>
+              <div className="flex flex-col gap-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div
+                    role="group"
+                    aria-label="Season Palette"
+                    className="flex items-center gap-1 rounded-xl bg-white/[0.06] p-1"
+                  >
+                    {SEASON_LIST.map((item) => {
+                      const isActive = season === item.id;
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          aria-pressed={isActive}
+                          onClick={() => onSeasonChange(item.id)}
+                          className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-sky-300 ${
+                            isActive
+                              ? 'bg-slate-100 text-slate-950 shadow-sm'
+                              : 'text-slate-300 hover:bg-white/10 hover:text-white'
+                          }`}
+                        >
+                          <span
+                            aria-hidden="true"
+                            className="h-2.5 w-2.5 rounded-full border border-black/20 shrink-0"
+                            style={{ backgroundColor: item.dotHex }}
+                          />
+                          <span>{item.label}</span>
+                        </button>
+                      );
+                    })}
                   </div>
-                  <input
-                    type="range"
-                    min={2}
-                    max={82}
-                    step={1}
-                    value={sunElevation}
-                    onChange={(e) => onSunElevationChange(Number(e.target.value))}
-                    className="showcase-slider w-full"
-                  />
-                </label>
 
-                <label className="flex flex-col gap-1.5">
-                  <div className="flex items-center justify-between text-xs text-slate-300">
-                    <span>Meadow Wind</span>
-                    <span className="font-mono-tabular text-slate-100">
-                      {Math.round(windStrength * 100)}%
-                    </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={onToggleGrowthPlay}
+                      aria-pressed={growthPlaying}
+                      aria-label={growthPlaying ? 'Pause growth timelapse' : 'Play growth timelapse'}
+                      className={`inline-flex items-center gap-1 rounded-xl border px-2.5 py-1 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                        growthPlaying
+                          ? 'border-emerald-300/60 bg-emerald-400/25 text-emerald-100'
+                          : 'border-white/12 bg-white/[0.06] text-slate-200 hover:bg-white/14'
+                      }`}
+                    >
+                      {growthPlaying ? (
+                        <Pause className="h-3.5 w-3.5" aria-hidden="true" />
+                      ) : (
+                        <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                      )}
+                      <span>{growthPlaying ? 'Pause Growth' : 'Grow Timelapse'}</span>
+                    </button>
                   </div>
-                  <input
-                    type="range"
-                    min={0}
-                    max={1}
-                    step={0.02}
-                    value={windStrength}
-                    onChange={(e) => onWindStrengthChange(Number(e.target.value))}
-                    className="showcase-slider w-full"
-                  />
-                </label>
+                </div>
+
+                <div className="grid grid-cols-1 items-center gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                  <label className="flex flex-col gap-1.5">
+                    <div className="flex items-center justify-between text-xs text-slate-300">
+                      <span>Time of Day</span>
+                      <span className="font-mono-tabular text-slate-100">
+                        {formatTimeOfDay(timeOfDay ?? MOOD_DEFAULT_HOURS[mood])}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      aria-label="Time of Day"
+                      min={0}
+                      max={24}
+                      step={0.25}
+                      value={timeOfDay ?? MOOD_DEFAULT_HOURS[mood]}
+                      onChange={(e) => onTimeOfDayChange(Number(e.target.value))}
+                      className="showcase-slider w-full"
+                    />
+                  </label>
+
+                  <label className="flex flex-col gap-1.5">
+                    <div className="flex items-center justify-between text-xs text-slate-300">
+                      <span>Plant Growth</span>
+                      <span className="font-mono-tabular text-slate-100">
+                        {Math.round(growthStage * 100)}%
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      aria-label="Plant Growth Stage"
+                      min={0}
+                      max={1}
+                      step={0.01}
+                      value={growthStage}
+                      onChange={(e) => onGrowthStageChange(Number(e.target.value))}
+                      className="showcase-slider w-full"
+                    />
+                  </label>
+
+                  <label className="flex flex-col gap-1.5">
+                    <div className="flex items-center justify-between text-xs text-slate-300">
+                      <span>Sun Elevation</span>
+                      <span className="font-mono-tabular text-slate-100">
+                        {Math.round(sunElevation)}°
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={2}
+                      max={82}
+                      step={1}
+                      value={sunElevation}
+                      onChange={(e) => onSunElevationChange(Number(e.target.value))}
+                      className="showcase-slider w-full"
+                    />
+                  </label>
+
+                  <label className="flex flex-col gap-1.5">
+                    <div className="flex items-center justify-between text-xs text-slate-300">
+                      <span>Meadow Wind</span>
+                      <span className="font-mono-tabular text-slate-100">
+                        {Math.round(windStrength * 100)}%
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={1}
+                      step={0.02}
+                      value={windStrength}
+                      onChange={(e) => onWindStrengthChange(Number(e.target.value))}
+                      className="showcase-slider w-full"
+                    />
+                  </label>
+                </div>
               </div>
             )}
 
@@ -1415,7 +1794,7 @@ export const ShowcaseHud: React.FC<ShowcaseHudProps> = ({
                   })}
                 </div>
                 <span className="hidden text-[11px] text-slate-400 lg:inline whitespace-nowrap shrink-0">
-                  F 3rd POV · G snap · H hide UI · Esc menu · Z/X/C/V tools
+                  F 3rd POV · G snap · H hide UI · Z/V/X/C tools · D dup · I drop
                 </span>
               </div>
             )}

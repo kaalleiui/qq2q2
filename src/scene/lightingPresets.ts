@@ -1,7 +1,8 @@
 export type LightingMood = 'noon' | 'golden' | 'twilight' | 'storm';
+export type SeasonId = 'spring' | 'summer' | 'autumn' | 'winter';
 export type CameraPresetId = 'overlook' | 'clockhouse' | 'oak' | 'cove' | 'stormSky';
 export type NavigationMode = 'orbit' | 'walk';
-export type InteractionTool = 'explore' | 'sculpt' | 'build' | 'remove';
+export type InteractionTool = 'explore' | 'select' | 'sculpt' | 'build' | 'remove';
 export type BuildCatalogChoice =
   | 'random'
   | 'tavern'
@@ -277,3 +278,142 @@ export function lerpRgb(a: RgbTuple, b: RgbTuple, t: number): RgbTuple {
     b: a.b + (b.b - a.b) * k,
   };
 }
+
+export function rgbToHex(c: RgbTuple): string {
+  const toByte = (v: number) =>
+    Math.max(0, Math.min(255, Math.round(v * 255)))
+      .toString(16)
+      .padStart(2, '0');
+  return `#${toByte(c.r)}${toByte(c.g)}${toByte(c.b)}`;
+}
+
+export function lerpHex(a: string, b: string, t: number): string {
+  return rgbToHex(lerpRgb(hexToRgb(a), hexToRgb(b), t));
+}
+
+export interface SeasonPalette {
+  id: SeasonId;
+  label: string;
+  grassSunTint: string;
+  grassShadowTint: string;
+  leafTint: string;
+  fogTint: string;
+  snowFactor: number;
+}
+
+export const SEASON_PRESETS: Record<SeasonId, SeasonPalette> = {
+  spring: {
+    id: 'spring',
+    label: 'Sakura',
+    grassSunTint: '#a5df64',
+    grassShadowTint: '#2b664f',
+    leafTint: '#f5b8c9',
+    fogTint: '#d8e4f5',
+    snowFactor: 0,
+  },
+  summer: {
+    id: 'summer',
+    label: 'Summer',
+    grassSunTint: '#a5db4c',
+    grassShadowTint: '#245c4c',
+    leafTint: '#ffffff',
+    fogTint: '#9cd4f0',
+    snowFactor: 0,
+  },
+  autumn: {
+    id: 'autumn',
+    label: 'Autumn',
+    grassSunTint: '#c8a642',
+    grassShadowTint: '#594230',
+    leafTint: '#e89648',
+    fogTint: '#e0be98',
+    snowFactor: 0,
+  },
+  winter: {
+    id: 'winter',
+    label: 'Winter',
+    grassSunTint: '#d5e2eb',
+    grassShadowTint: '#5a738d',
+    leafTint: '#c8dceb',
+    fogTint: '#c7d9e8',
+    snowFactor: 0.9,
+  },
+};
+
+export const MOOD_DEFAULT_HOURS: Record<LightingMood, number> = {
+  noon: 13.0,
+  golden: 17.5,
+  twilight: 20.0,
+  storm: 14.5,
+};
+
+const TOD_KEYFRAMES: Array<{ hour: number; preset: LightingPresetConfig; azim: number }> = [
+  { hour: 0, preset: LIGHTING_PRESETS.twilight, azim: 110 },
+  { hour: 5.5, preset: LIGHTING_PRESETS.twilight, azim: -82 },
+  { hour: 7.2, preset: LIGHTING_PRESETS.golden, azim: -68 },
+  { hour: 12.5, preset: LIGHTING_PRESETS.noon, azim: 32 },
+  { hour: 17.5, preset: LIGHTING_PRESETS.golden, azim: 68 },
+  { hour: 20.0, preset: LIGHTING_PRESETS.twilight, azim: 92 },
+  { hour: 24.0, preset: LIGHTING_PRESETS.twilight, azim: 110 },
+];
+
+/**
+ * Smoothly interpolates sun position, sky gradient, fog, shadows, and warm lantern glow
+ * for any hour in [0, 24].
+ */
+export function interpolateTimeOfDayPreset(hour: number): LightingPresetConfig {
+  const h = ((hour % 24) + 24) % 24;
+  let a = TOD_KEYFRAMES[0];
+  let b = TOD_KEYFRAMES[1];
+  for (let i = 0; i < TOD_KEYFRAMES.length - 1; i++) {
+    if (h >= TOD_KEYFRAMES[i].hour && h <= TOD_KEYFRAMES[i + 1].hour) {
+      a = TOD_KEYFRAMES[i];
+      b = TOD_KEYFRAMES[i + 1];
+      break;
+    }
+  }
+  const span = Math.max(0.001, b.hour - a.hour);
+  const t = Math.max(0, Math.min(1, (h - a.hour) / span));
+  const lerpNum = (x: number, y: number) => x + (y - x) * t;
+
+  return {
+    id: h >= 19 || h < 6 ? 'twilight' : h >= 16 || h < 8 ? 'golden' : 'noon',
+    label: formatTimeOfDay(h),
+    sunElevationDeg: lerpNum(a.preset.sunElevationDeg, b.preset.sunElevationDeg),
+    sunAzimuthDeg: lerpNum(a.azim, b.azim),
+    sunColor: lerpHex(a.preset.sunColor, b.preset.sunColor, t),
+    sunIntensity: lerpNum(a.preset.sunIntensity, b.preset.sunIntensity),
+    hemiSkyColor: lerpHex(a.preset.hemiSkyColor, b.preset.hemiSkyColor, t),
+    hemiGroundColor: lerpHex(a.preset.hemiGroundColor, b.preset.hemiGroundColor, t),
+    hemiIntensity: lerpNum(a.preset.hemiIntensity, b.preset.hemiIntensity),
+    skyZenith: lerpHex(a.preset.skyZenith, b.preset.skyZenith, t),
+    skyMid: lerpHex(a.preset.skyMid, b.preset.skyMid, t),
+    skyHorizon: lerpHex(a.preset.skyHorizon, b.preset.skyHorizon, t),
+    fogColor: lerpHex(a.preset.fogColor, b.preset.fogColor, t),
+    fogDensity: lerpNum(a.preset.fogDensity, b.preset.fogDensity),
+    cloudLightColor: lerpHex(a.preset.cloudLightColor, b.preset.cloudLightColor, t),
+    cloudShadowColor: lerpHex(a.preset.cloudShadowColor, b.preset.cloudShadowColor, t),
+    shadowTint: lerpHex(a.preset.shadowTint, b.preset.shadowTint, t),
+    grassSunTint: lerpHex(a.preset.grassSunTint, b.preset.grassSunTint, t),
+    grassShadowTint: lerpHex(a.preset.grassShadowTint, b.preset.grassShadowTint, t),
+    waterShallow: lerpHex(a.preset.waterShallow, b.preset.waterShallow, t),
+    waterDeep: lerpHex(a.preset.waterDeep, b.preset.waterDeep, t),
+    windowGlow: lerpNum(a.preset.windowGlow, b.preset.windowGlow),
+    rainOpacity: lerpNum(a.preset.rainOpacity, b.preset.rainOpacity),
+    wetness: lerpNum(a.preset.wetness, b.preset.wetness),
+    sunbeamOpacity: lerpNum(a.preset.sunbeamOpacity, b.preset.sunbeamOpacity),
+    mistOpacity: lerpNum(a.preset.mistOpacity, b.preset.mistOpacity),
+    defaultWind: lerpNum(a.preset.defaultWind, b.preset.defaultWind),
+    defaultCloudShadow: lerpNum(a.preset.defaultCloudShadow, b.preset.defaultCloudShadow),
+    autoLightningInterval: 0,
+    exposure: lerpNum(a.preset.exposure, b.preset.exposure),
+  };
+}
+
+export function formatTimeOfDay(hour: number): string {
+  const h = ((hour % 24) + 24) % 24;
+  const hh = Math.floor(h);
+  const mm = Math.floor((h - hh) * 60);
+  return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+}
+

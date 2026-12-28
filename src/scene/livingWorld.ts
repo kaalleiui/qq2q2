@@ -156,7 +156,7 @@ export function buildLivingWorld(u: SharedShaderUniforms): {
 
   // --- 4. DRIFTING SUNLIT BLOSSOM PETALS & POLLEN ---
   const petalCount = 85;
-  const petalGeom = new THREE.PlaneGeometry(0.16, 0.1);
+  const petalGeom = new THREE.PlaneGeometry(0.095, 0.06);
   const petalMat = new THREE.MeshBasicMaterial({
     color: 0xffffff,
     side: THREE.DoubleSide,

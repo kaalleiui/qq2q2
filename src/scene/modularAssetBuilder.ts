@@ -4,9 +4,53 @@ import { mulberry32 } from './terrainMath';
 import {
   createInkOutlineMaterial,
   createModularFoliageMaterial,
+  createOpticalLanternGlowMaterial,
   createStylizedObjectMaterial,
   SharedShaderUniforms,
 } from './stylizedShaders';
+
+let cachedContactShadowTex: THREE.CanvasTexture | null = null;
+
+/** Soft radial ground contact-shadow disc texture shared across placed modular props. */
+export function createContactShadowTexture(): THREE.CanvasTexture | null {
+  if (typeof document === 'undefined') return null;
+  if (cachedContactShadowTex) return cachedContactShadowTex;
+  const size = 64;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+  const grad = ctx.createRadialGradient(size / 2, size / 2, 2, size / 2, size / 2, size / 2);
+  grad.addColorStop(0, 'rgba(34, 42, 48, 0.34)');
+  grad.addColorStop(0.55, 'rgba(34, 42, 48, 0.16)');
+  grad.addColorStop(1, 'rgba(34, 42, 48, 0.0)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, size, size);
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.needsUpdate = true;
+  cachedContactShadowTex = tex;
+  return tex;
+}
+
+function addWarmGlowHalo(
+  parent: THREE.Group,
+  u: SharedShaderUniforms,
+  x: number,
+  y: number,
+  z: number,
+  scale = 1.8,
+  tintHex = '#ffd27a'
+): THREE.Mesh {
+  const mat = createOpticalLanternGlowMaterial(u, tintHex);
+  mat.uniforms.uScale.value = scale;
+  const halo = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), mat);
+  halo.position.set(x, y, z);
+  halo.userData.isGlowHalo = true;
+  halo.renderOrder = 3;
+  parent.add(halo);
+  return halo;
+}
 
 export interface BuiltModularProp {
   group: THREE.Group;
@@ -1526,6 +1570,489 @@ export function buildModularProp(
       cap.rotation.y = Math.PI / 4;
       cap.position.y = 2.18;
       group.add(rock, boardA, boardB, cap);
+      break;
+    }
+
+    // --- NEW HOUSE PARTS ---
+    case 'gable_wall': {
+      const shape = new THREE.Shape();
+      shape.moveTo(-1.0, 0);
+      shape.lineTo(1.0, 0);
+      shape.lineTo(0, 1.3);
+      shape.closePath();
+      const geom = new THREE.ExtrudeGeometry(shape, { depth: 0.3, bevelEnabled: false });
+      geom.translate(0, 0, -0.15);
+      addCleanMesh(group, geom, m.plaster, 0, 0, 0);
+      // Clean small round attic vent bezel
+      const ventRing = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.22, 0.34, 14), m.timber);
+      ventRing.rotation.x = Math.PI / 2;
+      ventRing.position.set(0, 0.56, 0);
+      const ventCore = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.16, 0.36, 12), m.glow);
+      ventCore.rotation.x = Math.PI / 2;
+      ventCore.position.set(0, 0.56, 0);
+      group.add(ventRing, ventCore);
+      break;
+    }
+
+    case 'roof_peak': {
+      const slopeLen = 1.72;
+      const tilt = 0.62;
+      const leftSlope = new THREE.Mesh(new THREE.BoxGeometry(slopeLen, 0.16, 2.4), m.roof);
+      leftSlope.position.set(-0.62, 0.78, 0);
+      leftSlope.rotation.z = tilt;
+      leftSlope.castShadow = true;
+      leftSlope.receiveShadow = true;
+      const rightSlope = leftSlope.clone();
+      rightSlope.position.x = 0.62;
+      rightSlope.rotation.z = -tilt;
+      const ridgeBeam = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.22, 2.48), m.timber);
+      ridgeBeam.position.set(0, 1.28, 0);
+      ridgeBeam.castShadow = true;
+      // Clean front & back bargeboards
+      for (const sz of [-1.2, 1.2]) {
+        const bargeL = new THREE.Mesh(new THREE.BoxGeometry(slopeLen + 0.08, 0.14, 0.08), m.timberLight);
+        bargeL.position.set(-0.62, 0.72, sz);
+        bargeL.rotation.z = tilt;
+        const bargeR = bargeL.clone();
+        bargeR.position.x = 0.62;
+        bargeR.rotation.z = -tilt;
+        group.add(bargeL, bargeR);
+      }
+      group.add(leftSlope, rightSlope, ridgeBeam);
+      break;
+    }
+
+    case 'roof_eave': {
+      const slab = new THREE.Mesh(new THREE.BoxGeometry(2.2, 0.14, 0.92), m.roof);
+      slab.position.set(0, 0.28, 0.06);
+      slab.rotation.x = 0.34;
+      slab.castShadow = true;
+      slab.receiveShadow = true;
+      group.add(slab);
+      for (const rx of [-0.82, 0, 0.82]) {
+        const rafter = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.12, 0.84), m.timber);
+        rafter.position.set(rx, 0.19, 0.02);
+        rafter.rotation.x = 0.34;
+        const brace = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.42, 0.09), m.timber);
+        brace.position.set(rx, 0.04, -0.26);
+        brace.rotation.x = -0.58;
+        group.add(rafter, brace);
+      }
+      break;
+    }
+
+    case 'brick_chimney': {
+      addCleanMesh(group, new THREE.BoxGeometry(0.7, 1.48, 0.7), m.brick, 0, 0.74, 0);
+      const collar = new THREE.Mesh(new THREE.BoxGeometry(0.84, 0.18, 0.84), m.stone);
+      collar.position.set(0, 1.46, 0);
+      collar.castShadow = true;
+      const flue = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.14, 0.46), m.soil);
+      flue.position.set(0, 1.54, 0);
+      const pot = new THREE.Mesh(new THREE.CylinderGeometry(0.17, 0.2, 0.32, 10), m.brick);
+      pot.position.set(0.1, 1.68, -0.05);
+      const potLip = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.19, 0.07, 10), m.stone);
+      potLip.position.set(0.1, 1.82, -0.05);
+      group.add(collar, flue, pot, potLip);
+      break;
+    }
+
+    // --- NEW FURNITURE ---
+    case 'cozy_bed': {
+      // Legs & sturdy oak bed frame
+      for (const sx of [-0.56, 0.56]) {
+        for (const sz of [-0.94, 0.94]) {
+          const leg = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.34, 0.12), m.timber);
+          leg.position.set(sx, 0.17, sz);
+          leg.castShadow = true;
+          group.add(leg);
+        }
+      }
+      const frame = new THREE.Mesh(new THREE.BoxGeometry(1.24, 0.18, 2.02), m.timber);
+      frame.position.set(0, 0.32, 0);
+      frame.castShadow = true;
+      const headboard = new THREE.Mesh(new THREE.BoxGeometry(1.26, 0.72, 0.12), m.timber);
+      headboard.position.set(0, 0.56, -0.96);
+      headboard.castShadow = true;
+      const footboard = new THREE.Mesh(new THREE.BoxGeometry(1.26, 0.36, 0.1), m.timber);
+      footboard.position.set(0, 0.44, 0.96);
+      // Cream mattress + cozy rose quilt + folded trim + soft pillow
+      const mattressMat = createStylizedObjectMaterial(u, {
+        baseColor: '#f5efe2',
+        highlightColor: '#fffdf7',
+        shadowColor: '#aba396',
+        roughness: 0.92,
+      });
+      const quiltMat = createStylizedObjectMaterial(u, {
+        baseColor: '#c95f59',
+        highlightColor: '#ea8d85',
+        shadowColor: '#763638',
+        roughness: 0.9,
+      });
+      const mattress = new THREE.Mesh(new THREE.BoxGeometry(1.12, 0.2, 1.84), mattressMat);
+      mattress.position.set(0, 0.47, 0);
+      const quilt = new THREE.Mesh(new THREE.BoxGeometry(1.18, 0.14, 1.24), quiltMat);
+      quilt.position.set(0, 0.55, 0.31);
+      quilt.castShadow = true;
+      const fold = new THREE.Mesh(new THREE.BoxGeometry(1.2, 0.08, 0.22), mattressMat);
+      fold.position.set(0, 0.585, -0.22);
+      const pillow = new THREE.Mesh(new THREE.BoxGeometry(0.76, 0.16, 0.42), mattressMat);
+      pillow.position.set(0, 0.62, -0.64);
+      pillow.rotation.x = 0.12;
+      group.add(frame, headboard, footboard, mattress, quilt, fold, pillow);
+      break;
+    }
+
+    case 'oak_table': {
+      const top = addWithOutline(group, new THREE.BoxGeometry(1.65, 0.1, 1.0), m.timberLight, m.outline, 0, 0.74, 0);
+      void top;
+      for (const sx of [-0.68, 0.68]) {
+        for (const sz of [-0.36, 0.36]) {
+          const leg = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.72, 0.11), m.timber);
+          leg.position.set(sx, 0.36, sz);
+          leg.castShadow = true;
+          group.add(leg);
+        }
+      }
+      const apronF = new THREE.Mesh(new THREE.BoxGeometry(1.36, 0.09, 0.06), m.timber);
+      apronF.position.set(0, 0.65, 0.36);
+      const apronB = apronF.clone();
+      apronB.position.z = -0.36;
+      const stretcher = new THREE.Mesh(new THREE.BoxGeometry(1.36, 0.07, 0.08), m.timber);
+      stretcher.position.set(0, 0.22, 0);
+      // Small ceramic mug detail
+      const mug = new THREE.Mesh(new THREE.CylinderGeometry(0.065, 0.055, 0.12, 10), m.plaster);
+      mug.position.set(0.38, 0.85, -0.14);
+      group.add(apronF, apronB, stretcher, mug);
+      break;
+    }
+
+    case 'wood_chair': {
+      for (const sx of [-0.22, 0.22]) {
+        for (const sz of [-0.22, 0.22]) {
+          const h = sz < 0 ? 0.96 : 0.46;
+          const leg = new THREE.Mesh(new THREE.BoxGeometry(0.07, h, 0.07), m.timber);
+          leg.position.set(sx, h * 0.5, sz);
+          leg.castShadow = true;
+          group.add(leg);
+        }
+      }
+      const seat = new THREE.Mesh(new THREE.BoxGeometry(0.56, 0.07, 0.54), m.timberLight);
+      seat.position.set(0, 0.46, 0);
+      seat.castShadow = true;
+      const backTop = new THREE.Mesh(new THREE.BoxGeometry(0.54, 0.11, 0.06), m.timberLight);
+      backTop.position.set(0, 0.88, -0.22);
+      const backMid = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.08, 0.05), m.timber);
+      backMid.position.set(0, 0.69, -0.22);
+      group.add(seat, backTop, backMid);
+      break;
+    }
+
+    case 'bookshelf': {
+      const back = new THREE.Mesh(new THREE.BoxGeometry(1.32, 1.88, 0.06), m.timber);
+      back.position.set(0, 0.94, -0.19);
+      const sideL = new THREE.Mesh(new THREE.BoxGeometry(0.09, 1.9, 0.44), m.timber);
+      sideL.position.set(-0.62, 0.95, 0);
+      sideL.castShadow = true;
+      const sideR = sideL.clone();
+      sideR.position.x = 0.62;
+      const top = new THREE.Mesh(new THREE.BoxGeometry(1.42, 0.1, 0.48), m.timberLight);
+      top.position.set(0, 1.9, 0.01);
+      top.castShadow = true;
+      group.add(back, sideL, sideR, top);
+
+      const bookPalette = [m.roof, m.petalGold, m.petalRose, m.oakLeaf, m.stone, m.brick];
+      for (const sy of [0.12, 0.56, 1.0, 1.44]) {
+        const shelf = new THREE.Mesh(new THREE.BoxGeometry(1.22, 0.06, 0.4), m.timberLight);
+        shelf.position.set(0, sy, 0.01);
+        group.add(shelf);
+        if (sy < 1.8) {
+          let bx = -0.5;
+          let bi = 0;
+          while (bx < 0.46) {
+            const bw = 0.06 + rand() * 0.045;
+            const bh = 0.24 + rand() * 0.12;
+            const mat = bookPalette[(bi + Math.floor(rand() * 3) + Math.round(sy * 10)) % bookPalette.length];
+            const book = new THREE.Mesh(new THREE.BoxGeometry(bw, bh, 0.26), mat);
+            book.position.set(bx + bw * 0.5, sy + 0.03 + bh * 0.5, 0.04);
+            if (bi % 5 === 4 && bx < 0.36) {
+              book.rotation.z = -0.14;
+              bx += bw + 0.07;
+            } else {
+              bx += bw + 0.018;
+            }
+            group.add(book);
+            bi++;
+          }
+        }
+      }
+      break;
+    }
+
+    case 'fireplace_hearth': {
+      const baseHearth = addCleanMesh(group, new THREE.BoxGeometry(1.56, 0.16, 0.92), m.stone, 0, 0.08, 0.06);
+      void baseHearth;
+      const sideL = new THREE.Mesh(new THREE.BoxGeometry(0.36, 1.24, 0.72), m.stoneDark);
+      sideL.position.set(-0.54, 0.76, -0.04);
+      sideL.castShadow = true;
+      const sideR = sideL.clone();
+      sideR.position.x = 0.54;
+      const backWall = new THREE.Mesh(new THREE.BoxGeometry(0.92, 1.26, 0.22), m.soil);
+      backWall.position.set(0, 0.76, -0.28);
+      const lintel = new THREE.Mesh(new THREE.BoxGeometry(1.48, 0.28, 0.76), m.stone);
+      lintel.position.set(0, 1.38, -0.02);
+      const mantel = new THREE.Mesh(new THREE.BoxGeometry(1.66, 0.14, 0.86), m.timber);
+      mantel.position.set(0, 1.56, 0.02);
+      mantel.castShadow = true;
+      // Glowing hearth embers & animated flames
+      const logA = new THREE.Mesh(new THREE.CylinderGeometry(0.065, 0.075, 0.62, 7), m.bark);
+      logA.rotation.z = Math.PI / 2 - 0.14;
+      logA.position.set(0, 0.24, -0.02);
+      const logB = logA.clone();
+      logB.rotation.y = 0.5;
+      const fOuter = new THREE.Mesh(new THREE.ConeGeometry(0.24, 0.62, 7), m.fireOuter);
+      fOuter.position.set(0, 0.5, -0.02);
+      const fMid = new THREE.Mesh(new THREE.ConeGeometry(0.16, 0.48, 6), m.fireMid);
+      fMid.position.set(0.02, 0.46, 0);
+      const fCore = new THREE.Mesh(new THREE.ConeGeometry(0.1, 0.3, 6), m.fireCore);
+      fCore.position.set(0, 0.38, 0.02);
+      group.add(sideL, sideR, backWall, lintel, mantel, logA, logB, fOuter, fMid, fCore);
+      fireParts.push(fOuter, fMid, fCore);
+      addWarmGlowHalo(group, u, 0, 0.56, 0.12, 1.9, '#ffbb66');
+      break;
+    }
+
+    case 'woven_rug': {
+      const outerMat = createStylizedObjectMaterial(u, {
+        baseColor: '#b94f47',
+        highlightColor: '#dd7b72',
+        shadowColor: '#692d31',
+        roughness: 0.94,
+        polygonOffset: true,
+        polygonOffsetFactor: -1,
+        polygonOffsetUnits: -1,
+      });
+      const innerMat = createStylizedObjectMaterial(u, {
+        baseColor: '#e7d5b2',
+        highlightColor: '#fbf2dd',
+        shadowColor: '#9c8a6d',
+        roughness: 0.94,
+        polygonOffset: true,
+        polygonOffsetFactor: -2,
+        polygonOffsetUnits: -2,
+      });
+      const base = new THREE.Mesh(new THREE.BoxGeometry(1.8, 0.032, 1.25), outerMat);
+      base.position.set(0, 0.016, 0);
+      base.receiveShadow = true;
+      const border = new THREE.Mesh(new THREE.BoxGeometry(1.48, 0.038, 0.94), innerMat);
+      border.position.set(0, 0.02, 0);
+      const diamond = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.044, 0.46), outerMat);
+      diamond.rotation.y = Math.PI / 4;
+      diamond.position.set(0, 0.023, 0);
+      group.add(base, border, diamond);
+      for (let i = -2; i <= 2; i++) {
+        const tz = i * 0.22;
+        const fringeL = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.02, 0.06), innerMat);
+        fringeL.position.set(-0.96, 0.01, tz);
+        const fringeR = fringeL.clone();
+        fringeR.position.x = 0.96;
+        group.add(fringeL, fringeR);
+      }
+      break;
+    }
+
+    // --- NEW GARDEN & WATER ---
+    case 'waterfall_ledge': {
+      const rockLGeom = new THREE.DodecahedronGeometry(0.86, 1);
+      sculptWatertightRock(rockLGeom, seed + 3, { amp: 0.18, flattenBottom: 0.35, scaleX: 0.95, scaleY: 1.8, scaleZ: 0.85 });
+      const rockL = new THREE.Mesh(rockLGeom, m.stoneDark);
+      rockL.position.set(-0.92, 1.28, -0.18);
+      rockL.castShadow = true;
+      rockL.receiveShadow = true;
+
+      const rockRGeom = new THREE.DodecahedronGeometry(0.82, 1);
+      sculptWatertightRock(rockRGeom, seed + 17, { amp: 0.19, flattenBottom: 0.35, scaleX: 0.95, scaleY: 1.72, scaleZ: 0.82 });
+      const rockR = new THREE.Mesh(rockRGeom, m.stoneDark);
+      rockR.position.set(0.94, 1.22, -0.14);
+      rockR.castShadow = true;
+      rockR.receiveShadow = true;
+
+      const backGeom = new THREE.DodecahedronGeometry(1.15, 1);
+      sculptWatertightRock(backGeom, seed + 29, { amp: 0.16, flattenBottom: 0.32, scaleX: 1.32, scaleY: 1.25, scaleZ: 0.65 });
+      const backRock = new THREE.Mesh(backGeom, m.stoneDark);
+      backRock.position.set(0, 1.18, -0.52);
+      backRock.castShadow = true;
+
+      const upperPool = new THREE.Mesh(new THREE.BoxGeometry(1.24, 0.18, 0.72), m.water);
+      upperPool.position.set(0, 2.38, -0.2);
+      const fallSheet = new THREE.Mesh(new THREE.BoxGeometry(1.06, 2.32, 0.16), m.water);
+      fallSheet.position.set(0, 1.24, 0.16);
+      const lowerPool = new THREE.Mesh(new THREE.CylinderGeometry(1.05, 1.15, 0.12, 14), m.water);
+      lowerPool.position.set(0, 0.06, 0.42);
+      const foamMat = new THREE.MeshBasicMaterial({ color: '#eefaff', transparent: true, opacity: 0.86 });
+      const foamRing = new THREE.Mesh(new THREE.CylinderGeometry(0.72, 0.82, 0.14, 12), foamMat);
+      foamRing.position.set(0, 0.09, 0.3);
+      const foamCrest = new THREE.Mesh(new THREE.BoxGeometry(1.08, 0.16, 0.24), foamMat);
+      foamCrest.position.set(0, 2.4, 0.14);
+      group.add(rockL, rockR, backRock, upperPool, fallSheet, lowerPool, foamRing, foamCrest);
+      break;
+    }
+
+    case 'wooden_dock': {
+      // Stout corner timber pilings
+      for (const sx of [-0.84, 0.84]) {
+        for (const sz of [-1.05, 0, 1.05]) {
+          const piling = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.125, sz === 1.05 ? 0.92 : 0.62, 8), m.bark);
+          piling.position.set(sx, sz === 1.05 ? 0.34 : 0.14, sz);
+          piling.castShadow = true;
+          group.add(piling);
+        }
+      }
+      // Side stringers
+      for (const sx of [-0.82, 0.82]) {
+        const beam = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.14, 2.52), m.timber);
+        beam.position.set(sx, 0.28, 0);
+        group.add(beam);
+      }
+      // Individual weathered wooden planks
+      for (let i = 0; i < 8; i++) {
+        const pz = -1.12 + i * 0.32;
+        const plank = new THREE.Mesh(new THREE.BoxGeometry(2.0, 0.08, 0.27), i % 2 === 0 ? m.timberLight : m.timber);
+        plank.position.set(0, 0.38, pz);
+        plank.castShadow = true;
+        plank.receiveShadow = true;
+        group.add(plank);
+      }
+      // Rope cap on front mooring piling
+      const ropeCap = new THREE.Mesh(new THREE.TorusGeometry(0.125, 0.025, 6, 12), m.treeRing);
+      ropeCap.rotation.x = Math.PI / 2;
+      ropeCap.position.set(0.84, 0.68, 1.05);
+      group.add(ropeCap);
+      break;
+    }
+
+    case 'wooden_rowboat': {
+      const hullShape = new THREE.Shape();
+      hullShape.moveTo(0, -1.22);
+      hullShape.quadraticCurveTo(0.58, -0.58, 0.56, 0.2);
+      hullShape.quadraticCurveTo(0.54, 0.96, 0.28, 1.2);
+      hullShape.lineTo(-0.28, 1.2);
+      hullShape.quadraticCurveTo(-0.54, 0.96, -0.56, 0.2);
+      hullShape.quadraticCurveTo(-0.58, -0.58, 0, -1.22);
+
+      const hole = new THREE.Path();
+      hole.moveTo(0, -1.04);
+      hole.quadraticCurveTo(0.45, -0.5, 0.43, 0.2);
+      hole.quadraticCurveTo(0.42, 0.84, 0.2, 1.05);
+      hole.lineTo(-0.2, 1.05);
+      hole.quadraticCurveTo(-0.42, 0.84, -0.43, 0.2);
+      hole.quadraticCurveTo(-0.45, -0.5, 0, -1.04);
+      hullShape.holes.push(hole);
+
+      const hullGeom = new THREE.ExtrudeGeometry(hullShape, { depth: 0.46, bevelEnabled: true, bevelSize: 0.03, bevelThickness: 0.03, bevelSegments: 1 });
+      hullGeom.rotateX(-Math.PI / 2);
+      hullGeom.translate(0, 0.14, 0);
+      addCleanMesh(group, hullGeom, m.timber, 0, 0, 0);
+
+      // Solid bottom keel plank
+      const floorGeom = new THREE.CylinderGeometry(0.42, 0.34, 0.14, 10);
+      floorGeom.scale(1.0, 1.0, 2.3);
+      const boatFloor = new THREE.Mesh(floorGeom, m.bark);
+      boatFloor.position.set(0, 0.11, 0);
+      group.add(boatFloor);
+
+      // Bench thwarts
+      for (const bz of [-0.42, 0.18, 0.78]) {
+        const seat = new THREE.Mesh(new THREE.BoxGeometry(bz === -0.42 ? 0.74 : 0.86, 0.06, 0.24), m.timberLight);
+        seat.position.set(0, 0.44, bz);
+        seat.castShadow = true;
+        group.add(seat);
+      }
+      // Resting wooden oars
+      for (const ox of [-0.28, 0.28]) {
+        const shaft = new THREE.Mesh(new THREE.CylinderGeometry(0.028, 0.028, 1.45, 7), m.timberLight);
+        shaft.rotation.x = Math.PI / 2;
+        shaft.rotation.z = ox > 0 ? -0.06 : 0.06;
+        shaft.position.set(ox, 0.52, 0.12);
+        const blade = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.03, 0.42), m.treeRing);
+        blade.position.set(ox, 0.52, 0.88);
+        group.add(shaft, blade);
+      }
+      break;
+    }
+
+    // --- NEW EXTERIOR DETAILS ---
+    case 'garden_hedge': {
+      const shrubGroup = new THREE.Group();
+      const body = new THREE.Mesh(new THREE.BoxGeometry(1.94, 0.86, 0.72), m.shrubLeaf);
+      body.position.set(0, 0.43, 0);
+      body.castShadow = true;
+      body.receiveShadow = true;
+      shrubGroup.add(body);
+      for (let i = -2; i <= 2; i++) {
+        const puff = new THREE.Mesh(new THREE.DodecahedronGeometry(0.32 + (i % 2 === 0 ? 0.04 : 0), 1), m.shrubLeaf);
+        puff.position.set(i * 0.4, 0.82, (i % 2 === 0 ? 0.05 : -0.04));
+        puff.scale.set(1.15, 0.72, 1.05);
+        puff.castShadow = true;
+        shrubGroup.add(puff);
+      }
+      // Cute tiny blossom specks on the hedge
+      for (let i = 0; i < 6; i++) {
+        const bl = new THREE.Mesh(new THREE.DodecahedronGeometry(0.055, 0), i % 2 === 0 ? m.petalGold : m.petalRose);
+        bl.position.set((rand() - 0.5) * 1.6, 0.65 + rand() * 0.35, 0.36 + (rand() - 0.5) * 0.06);
+        shrubGroup.add(bl);
+      }
+      group.add(shrubGroup);
+      swayTargets.push(shrubGroup);
+      break;
+    }
+
+    case 'stone_path_tile': {
+      const base = new THREE.Mesh(new THREE.BoxGeometry(1.48, 0.035, 1.48), m.soil);
+      base.position.set(0, 0.0175, 0);
+      base.receiveShadow = true;
+      group.add(base);
+      const stones = [
+        { x: -0.34, z: -0.32, r: 0.36, sx: 1.12, sz: 0.96 },
+        { x: 0.36, z: -0.26, r: 0.34, sx: 1.04, sz: 1.08 },
+        { x: -0.22, z: 0.36, r: 0.38, sx: 1.24, sz: 0.9 },
+        { x: 0.42, z: 0.36, r: 0.28, sx: 0.94, sz: 0.94 },
+        { x: 0.02, z: -0.02, r: 0.24, sx: 0.95, sz: 0.88 },
+      ];
+      for (let i = 0; i < stones.length; i++) {
+        const s = stones[i];
+        const tile = new THREE.Mesh(new THREE.CylinderGeometry(s.r * 0.9, s.r, 0.075, 7), i % 2 === 0 ? m.stone : m.stoneDark);
+        tile.scale.set(s.sx, 1, s.sz);
+        tile.position.set(s.x, 0.042, s.z);
+        tile.rotation.y = i * 0.9 + rand() * 0.4;
+        tile.receiveShadow = true;
+        group.add(tile);
+      }
+      break;
+    }
+
+    case 'glowing_lantern': {
+      const plinth = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.24, 0.22, 8), m.stone);
+      plinth.position.set(0, 0.11, 0);
+      plinth.castShadow = true;
+      const post = addWithOutline(group, new THREE.CylinderGeometry(0.055, 0.075, 2.08, 8), m.iron, m.outline, 0, 1.15, 0);
+      void post;
+      const arm = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.06, 0.06), m.iron);
+      arm.position.set(0.2, 2.12, 0);
+      const brace = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.045, 0.045), m.iron);
+      brace.position.set(0.13, 1.98, 0);
+      brace.rotation.z = 0.72;
+      const finial = new THREE.Mesh(new THREE.ConeGeometry(0.075, 0.16, 6), m.brass);
+      finial.position.set(0, 2.26, 0);
+      // Hanging warm lantern housing
+      const lTop = new THREE.Mesh(new THREE.ConeGeometry(0.19, 0.14, 4), m.iron);
+      lTop.rotation.y = Math.PI / 4;
+      lTop.position.set(0.38, 2.02, 0);
+      const lCore = new THREE.Mesh(new THREE.BoxGeometry(0.2, 0.26, 0.2), m.glow);
+      lCore.position.set(0.38, 1.84, 0);
+      const lBase = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.05, 0.22), m.iron);
+      lBase.position.set(0.38, 1.69, 0);
+      group.add(plinth, arm, brace, finial, lTop, lCore, lBase);
+      addWarmGlowHalo(group, u, 0.38, 1.84, 0, 2.35, '#ffd778');
       break;
     }
 

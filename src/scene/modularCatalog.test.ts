@@ -50,12 +50,14 @@ test('flat-island plateau stays level inside bounds and slopes to sea outside', 
   }
 });
 
-test('modular catalog defines 6 categories with non-empty unique asset ids', () => {
-  assert.equal(MODULAR_CATEGORIES.length, 6);
+test('modular catalog defines 8 categories with unique asset ids', () => {
+  assert.equal(MODULAR_CATEGORIES.length, 8);
   const ids = new Set<string>();
   for (const cat of MODULAR_CATEGORIES) {
     const items = getAssetsByCategory(cat.id);
-    assert.ok(items.length > 0, `Category ${cat.id} should have items`);
+    if (cat.id !== 'prefabs') {
+      assert.ok(items.length > 0, `Category ${cat.id} should have items`);
+    }
     for (const item of items) {
       assert.ok(!ids.has(item.id), `Duplicate asset id: ${item.id}`);
       ids.add(item.id);
@@ -380,4 +382,86 @@ test('sculptWatertightRock keeps shared corners of non-indexed geometries 100% w
     }
   }
 });
+
+test('builderHelpers drag-line, smart snap, marquee, prefabs, and growth scaling', async () => {
+  const {
+    computeDragLinePlacements,
+    computeGrowthScaleFactor,
+    computeSmartSnap,
+    createPrefabFromProps,
+    instantiatePrefabAt,
+    isPointInMarquee,
+  } = await import('./builderHelpers');
+  const { isValidPrefab } = await import('./prefabStorage');
+
+  // Drag line produces evenly spaced rotated segments along X axis
+  const line = computeDragLinePlacements(0, 0, 6, 0, 2.0, 12);
+  assert.ok(line.length >= 4);
+  assert.equal(line[0].x, 0);
+  assert.ok(Math.abs(line[line.length - 1].x - 6) < 1e-6);
+
+  // Marquee hit test works regardless of drag direction
+  assert.equal(isPointInMarquee(50, 50, 20, 20, 80, 80), true);
+  assert.equal(isPointInMarquee(50, 50, 80, 80, 20, 20), true);
+  assert.equal(isPointInMarquee(10, 50, 20, 20, 80, 80), false);
+
+  // Smart snap aligns roof peak cleanly onto wall top
+  const wallDef = getModularAssetDef('plaster_wall')!;
+  const roofDef = getModularAssetDef('roof_peak')!;
+  const existing = [
+    {
+      id: 'w1',
+      assetId: 'plaster_wall' as const,
+      x: 4,
+      y: 2.8,
+      z: 2,
+      rotationY: 0,
+      scale: 1,
+      seed: 1,
+    },
+  ];
+  const roofSnap = computeSmartSnap(roofDef, 4.2, 2.8, 2.1, 0, 1, existing, () => wallDef);
+  assert.ok(Math.abs(roofSnap.y - (2.8 + wallDef.height)) < 1e-5);
+  assert.equal(roofSnap.x, 4);
+  assert.equal(roofSnap.z, 2);
+  assert.equal(roofSnap.snappedKind, 'roofTop');
+
+  // Smart snap joins bare wall corner / inline cleanly
+  const wallSnap = computeSmartSnap(wallDef, 5.9, 2.8, 2.1, 0, 1, existing, () => wallDef);
+  assert.equal(wallSnap.snappedKind, 'wallCorner');
+
+  // Prefab creation, validation, and rotated instantiation round-trip
+  const prefab = createPrefabFromProps('Cozy Corner', [
+    { id: 'p1', assetId: 'oak_table', x: 2, y: 2.8, z: 2, rotationY: 0, scale: 1, seed: 11 },
+    { id: 'p2', assetId: 'wood_chair', x: 3, y: 2.8, z: 2, rotationY: Math.PI / 2, scale: 1, seed: 12 },
+  ]);
+  assert.ok(prefab);
+  assert.equal(isValidPrefab(prefab), true);
+  const instances = instantiatePrefabAt(prefab!, 10, 2.8, -4, Math.PI / 2, 1);
+  assert.equal(instances.length, 2);
+  assert.equal(instances[0].assetId, 'oak_table');
+
+  // Growth stage scaling animates sprout -> mature
+  const early = computeGrowthScaleFactor('broadleaf_oak', 0);
+  const full = computeGrowthScaleFactor('broadleaf_oak', 1);
+  assert.ok(early < full);
+  assert.equal(full, 1);
+  assert.equal(computeGrowthScaleFactor('plaster_wall', 0), 1);
+});
+
+test('seasonal palettes and continuous time-of-day interpolation', async () => {
+  const { formatTimeOfDay, interpolateTimeOfDayPreset, SEASON_PRESETS } = await import(
+    './lightingPresets'
+  );
+  assert.ok(SEASON_PRESETS.spring.leafTint !== SEASON_PRESETS.summer.leafTint);
+  assert.ok(SEASON_PRESETS.winter.snowFactor > 0.5);
+  assert.equal(SEASON_PRESETS.summer.snowFactor, 0);
+
+  const noon = interpolateTimeOfDayPreset(12.5);
+  const dusk = interpolateTimeOfDayPreset(19.8);
+  assert.ok(noon.sunElevationDeg > dusk.sunElevationDeg);
+  assert.ok(dusk.windowGlow > noon.windowGlow);
+  assert.equal(formatTimeOfDay(17.5), '17:30');
+});
+
 

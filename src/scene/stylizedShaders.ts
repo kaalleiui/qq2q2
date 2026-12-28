@@ -32,6 +32,8 @@ export interface SharedShaderUniforms {
   uLowSunWarmth: { value: number };
   uWaterMap: { value: THREE.DataTexture };
   uWaterSimSize: { value: number };
+  uSeasonLeafTint: { value: THREE.Color };
+  uSeasonSnow: { value: number };
   uDebugMode: { value: number }; // 0=Final, 1=Lighting, 2=Cel Bands, 3=Normals
 }
 
@@ -78,6 +80,8 @@ export function createSharedShaderUniforms(): SharedShaderUniforms {
     uLowSunWarmth: { value: 0.0 },
     uWaterMap: { value: createEmptyWaterMap() },
     uWaterSimSize: { value: 128.0 },
+    uSeasonLeafTint: { value: new THREE.Color('#ffffff') },
+    uSeasonSnow: { value: 0.0 },
     uDebugMode: { value: 0 },
   };
 }
@@ -537,6 +541,7 @@ export function createTerrainMaterial(
       uWetness: u.uWetness,
       uWaterMap: u.uWaterMap,
       uWaterSimSize: u.uWaterSimSize,
+      uSeasonSnow: u.uSeasonSnow,
       uDebugMode: u.uDebugMode,
       uPaintMap: { value: paintMap },
       uTerrainSize: { value: terrainSize },
@@ -584,6 +589,7 @@ export function createTerrainMaterial(
       uniform float uWetness;
       uniform sampler2D uWaterMap;
       uniform float uWaterSimSize;
+      uniform float uSeasonSnow;
       uniform float uDebugMode;
       uniform sampler2D uPaintMap;
       uniform float uTerrainSize;
@@ -723,6 +729,15 @@ export function createTerrainMaterial(
           surface += causticCol * cWeb * depthFade * (0.58 + 0.42 * cShadow);
         }
 
+        // Winter snow blanket across meadow & gentle hill crests
+        if (uSeasonSnow > 0.01) {
+          float snowNoise = fbm2(vWorldPos.xz * 0.24 + vec2(3.1, -1.9));
+          float snowSlope = smoothstep(0.32, 0.72, baseN.y + (snowNoise - 0.5) * 0.22);
+          float snowMask = snowSlope * uSeasonSnow * (1.0 - smoothstep(-0.3, 0.45, vWaterDepth)) * (1.0 - pathEdge * 0.42);
+          vec3 snowShade = mix(vec3(0.76, 0.85, 0.96), vec3(0.97, 0.99, 1.0), smoothstep(0.16, 0.72, cel));
+          surface = mix(surface, snowShade, clamp(snowMask * 0.98, 0.0, 0.96));
+        }
+
         // Balanced sky-bounce ambient lighting (rich shadows, crisp sunlit hills!)
         vec3 ambientTint = computeLuminousAmbient(uSkyHorizon, uShadowTint, uSunColor, cel, uLowSunWarmth);
         surface *= ambientTint;
@@ -774,6 +789,7 @@ export function createGrassMaterial(u: SharedShaderUniforms): THREE.ShaderMateri
       uWetness: u.uWetness,
       uWaterMap: u.uWaterMap,
       uWaterSimSize: u.uWaterSimSize,
+      uSeasonSnow: u.uSeasonSnow,
       uDebugMode: u.uDebugMode,
     },
     vertexShader: /* glsl */ `
@@ -844,6 +860,7 @@ export function createGrassMaterial(u: SharedShaderUniforms): THREE.ShaderMateri
       uniform float uWetness;
       uniform sampler2D uWaterMap;
       uniform float uWaterSimSize;
+      uniform float uSeasonSnow;
       uniform float uDebugMode;
 
       varying vec2 vUv;
@@ -936,6 +953,11 @@ export function createGrassMaterial(u: SharedShaderUniforms): THREE.ShaderMateri
         if (waterTouch > 0.01) {
           vec3 wetDarkGrass = col * vec3(0.46, 0.58, 0.55);
           col = mix(col, wetDarkGrass, waterTouch * 0.80);
+        }
+
+        if (uSeasonSnow > 0.01) {
+          vec3 frostCol = mix(vec3(0.76, 0.85, 0.94), vec3(0.95, 0.98, 1.0), smoothstep(0.2, 0.85, tipFactor));
+          col = mix(col, frostCol, uSeasonSnow * (0.48 + tipFactor * 0.42));
         }
 
         // Exact same ambient tint as terrain so roots never pop darker or brighter than the hillside!
@@ -1065,6 +1087,8 @@ export function createFoliageMaterial(
       uLightningFlash: u.uLightningFlash,
       uLightningPos: u.uLightningPos,
       uWetness: u.uWetness,
+      uSeasonLeafTint: u.uSeasonLeafTint,
+      uSeasonSnow: u.uSeasonSnow,
       uDebugMode: u.uDebugMode,
       uLeafSun: { value: new THREE.Color(palette.sun) },
       uLeafMid: { value: new THREE.Color(palette.mid) },
@@ -1122,6 +1146,8 @@ export function createFoliageMaterial(
       uniform float uLightningFlash;
       uniform vec3 uLightningPos;
       uniform float uWetness;
+      uniform vec3 uSeasonLeafTint;
+      uniform float uSeasonSnow;
       uniform float uDebugMode;
       uniform vec3 uLeafSun;
       uniform vec3 uLeafMid;
@@ -1151,13 +1177,21 @@ export function createFoliageMaterial(
         float lightVal = clamp(ndl * 0.70 * cShadow + topBias * 0.26 + (dapple - 0.5) * 0.26 * uBrushDetail, 0.0, 1.0);
         float cel = celQuantize(lightVal, uCelBands);
 
-        // Natural lush forest-emerald/teal shadow (subtle atmospheric blend, NO purple cast!)
-        vec3 leafDeepShadow = mix(uLeafShadow, uLeafShadow * 0.82 + uShadowTint * 0.18, 0.35);
-        vec3 col = mix(leafDeepShadow, uLeafMid, smoothstep(0.08, 0.48, cel));
-        col = mix(col, uLeafSun, smoothstep(0.52, 0.88, cel));
+        // Natural lush forest-emerald/teal shadow in Summer; rich cherry-blossom/amber hue shift in Spring/Autumn
+        float sChroma = clamp(length(vec3(1.0) - uSeasonLeafTint) * 1.65, 0.0, 0.86);
+        vec3 sSun = mix(uLeafSun, uSeasonLeafTint * 1.06, sChroma);
+        vec3 sMid = mix(uLeafMid, uSeasonLeafTint * 0.82, sChroma);
+        vec3 sShadow = mix(uLeafShadow, uSeasonLeafTint * 0.50, sChroma * 0.85);
+        vec3 leafDeepShadow = mix(sShadow, sShadow * 0.82 + uShadowTint * 0.18, 0.35);
+        vec3 col = mix(leafDeepShadow, sMid, smoothstep(0.08, 0.48, cel));
+        col = mix(col, sSun, smoothstep(0.52, 0.88, cel));
         // Subtle painted individual leaf-tip fleck variation
         col *= mix(0.88, 1.10, mix(clusterFine, leafDot, 0.45) * uBrushDetail);
         col *= vTint;
+        if (uSeasonSnow > 0.01) {
+          float snowCap = smoothstep(0.32, 0.74, N.y + (clusterFine - 0.5) * 0.24) * uSeasonSnow;
+          col = mix(col, mix(vec3(0.76, 0.85, 0.95), vec3(0.96, 0.98, 1.0), cel), clamp(snowCap * 0.9, 0.0, 0.9));
+        }
 
         float rim = pow(1.0 - max(dot(N, V), 0.0), 2.5);
         float topMask = clamp(N.y * 0.5 + 0.5, 0.0, 1.0);
@@ -1211,6 +1245,8 @@ export function createLeafCardMaterial(
       uLowSunWarmth: u.uLowSunWarmth,
       uLightningFlash: u.uLightningFlash,
       uLightningPos: u.uLightningPos,
+      uSeasonLeafTint: u.uSeasonLeafTint,
+      uSeasonSnow: u.uSeasonSnow,
       uDebugMode: u.uDebugMode,
       uLeafSun: { value: new THREE.Color(palette.sun) },
       uLeafMid: { value: new THREE.Color(palette.mid) },
@@ -1272,6 +1308,8 @@ export function createLeafCardMaterial(
       uniform float uLowSunWarmth;
       uniform float uLightningFlash;
       uniform vec3 uLightningPos;
+      uniform vec3 uSeasonLeafTint;
+      uniform float uSeasonSnow;
       uniform float uDebugMode;
       uniform vec3 uLeafSun;
       uniform vec3 uLeafMid;
@@ -1311,12 +1349,20 @@ export function createLeafCardMaterial(
         float rawLight = clamp(ndl * 0.70 * cShadow + topBias * 0.26 + (dapple - 0.5) * 0.22, 0.0, 1.0);
         float cel = celQuantize(rawLight, uCelBands);
 
-        // Seamless natural forest shadow (zero purple bleed!)
-        vec3 leafDeepShadow = mix(uLeafShadow, uLeafShadow * 0.82 + uShadowTint * 0.18, 0.30);
-        vec3 col = mix(leafDeepShadow, uLeafMid, smoothstep(0.08, 0.48, cel));
-        col = mix(col, uLeafSun, smoothstep(0.52, 0.88, cel));
+        // Seamless natural forest shadow in Summer; true Sakura/Autumn seasonal foliage colors
+        float sChroma = clamp(length(vec3(1.0) - uSeasonLeafTint) * 1.65, 0.0, 0.86);
+        vec3 sSun = mix(uLeafSun, uSeasonLeafTint * 1.06, sChroma);
+        vec3 sMid = mix(uLeafMid, uSeasonLeafTint * 0.82, sChroma);
+        vec3 sShadow = mix(uLeafShadow, uSeasonLeafTint * 0.50, sChroma * 0.85);
+        vec3 leafDeepShadow = mix(sShadow, sShadow * 0.82 + uShadowTint * 0.18, 0.30);
+        vec3 col = mix(leafDeepShadow, sMid, smoothstep(0.08, 0.48, cel));
+        col = mix(col, sSun, smoothstep(0.52, 0.88, cel));
         col *= mix(0.88, 1.10, leafDot);
         col *= vTint;
+        if (uSeasonSnow > 0.01) {
+          float snowCap = smoothstep(0.3, 0.75, N.y + (clusterMacro - 0.5) * 0.24) * uSeasonSnow;
+          col = mix(col, mix(vec3(0.76, 0.85, 0.95), vec3(0.96, 0.98, 1.0), cel), clamp(snowCap * 0.9, 0.0, 0.9));
+        }
 
         // Backlit SSS glow through thin outer leaf tufts
         float sss = pow(max(dot(-V, L), 0.0), 2.5);
@@ -1362,6 +1408,8 @@ export function createModularFoliageMaterial(
       uLightningFlash: u.uLightningFlash,
       uLightningPos: u.uLightningPos,
       uWetness: u.uWetness,
+      uSeasonLeafTint: u.uSeasonLeafTint,
+      uSeasonSnow: u.uSeasonSnow,
       uDebugMode: u.uDebugMode,
       uLeafSun: { value: new THREE.Color(palette.sun) },
       uLeafMid: { value: new THREE.Color(palette.mid) },
@@ -1404,6 +1452,8 @@ export function createModularFoliageMaterial(
       uniform float uLightningFlash;
       uniform vec3 uLightningPos;
       uniform float uWetness;
+      uniform vec3 uSeasonLeafTint;
+      uniform float uSeasonSnow;
       uniform float uDebugMode;
       uniform vec3 uLeafSun;
       uniform vec3 uLeafMid;
@@ -1440,16 +1490,25 @@ export function createModularFoliageMaterial(
         float lightVal = clamp(ndl * 0.70 * cShadow + topBias * 0.28 + (leafMask - 0.5) * 0.30 * uBrushDetail, 0.0, 1.0);
         float cel = celQuantize(lightVal, uCelBands);
 
-        // Lush, cohesive emerald-forest shading (ZERO purple cast!)
-        vec3 forestShadow = mix(uLeafShadow, uLeafShadow * 0.80 + uShadowTint * 0.20, 0.22);
-        vec3 col = mix(forestShadow, uLeafMid, smoothstep(0.08, 0.46, cel));
-        col = mix(col, uLeafSun, smoothstep(0.52, 0.88, cel));
+        // Lush emerald-forest shading in Summer; true Sakura blossom pink & Autumn amber in seasonal modes
+        float sChroma = clamp(length(vec3(1.0) - uSeasonLeafTint) * 1.65, 0.0, 0.86);
+        vec3 sSun = mix(uLeafSun, uSeasonLeafTint * 1.06, sChroma);
+        vec3 sMid = mix(uLeafMid, uSeasonLeafTint * 0.82, sChroma);
+        vec3 sShadow = mix(uLeafShadow, uSeasonLeafTint * 0.50, sChroma * 0.85);
+        vec3 forestShadow = mix(sShadow, sShadow * 0.80 + uShadowTint * 0.20, 0.22);
+        vec3 col = mix(forestShadow, sMid, smoothstep(0.08, 0.46, cel));
+        col = mix(col, sSun, smoothstep(0.52, 0.88, cel));
 
         // Painted leaf brushstroke contrast & warm sunlit crown flecks
         float strokeLit = mix(0.84, 1.14, mix(rosette, fineLeaf, 0.48) * uBrushDetail);
         col *= strokeLit;
         float sunFleck = smoothstep(0.68, 0.88, fineLeaf * topBias) * cel * 0.22;
-        col = mix(col, mix(uLeafSun, uSunColor, 0.35), sunFleck);
+        col = mix(col, mix(sSun, uSunColor, 0.35), sunFleck);
+
+        if (uSeasonSnow > 0.01) {
+          float snowCap = smoothstep(0.28, 0.72, N.y + (rosette - 0.5) * 0.26) * uSeasonSnow;
+          col = mix(col, mix(vec3(0.76, 0.85, 0.95), vec3(0.96, 0.98, 1.0), cel), clamp(snowCap * 0.88, 0.0, 0.88));
+        }
 
         // Soft subsurface backlit glow through outer canopy leaves
         float rim = pow(1.0 - max(dot(N, V), 0.0), 2.5);
@@ -1533,6 +1592,7 @@ export function createStylizedObjectMaterial(
       uLightningPos: u.uLightningPos,
       uWindowGlow: u.uWindowGlow,
       uWetness: u.uWetness,
+      uSeasonSnow: u.uSeasonSnow,
       uDebugMode: u.uDebugMode,
       uBaseColor: { value: new THREE.Color(opts.baseColor) },
       uShadowColor: { value: new THREE.Color(opts.shadowColor) },
@@ -1578,6 +1638,7 @@ export function createStylizedObjectMaterial(
       uniform vec3 uLightningPos;
       uniform float uWindowGlow;
       uniform float uWetness;
+      uniform float uSeasonSnow;
       uniform float uDebugMode;
 
       uniform vec3 uBaseColor;
@@ -1749,10 +1810,16 @@ export function createStylizedObjectMaterial(
         float inkEdge = smoothstep(0.72, 0.94, rim) * uOutlineStrength * 0.22;
         col = mix(col, shadowCol * 0.72, inkEdge);
 
+        if (uSeasonSnow > 0.01 && uEmissiveWarm < 0.5 && (uSurfaceType > 2.5 && uSurfaceType < 6.5 || uMossTop > 0.5)) {
+          float frostNoise = fbm2(triUv * 1.6 + vec2(0.4, -1.2));
+          float snowTop = smoothstep(0.46, 0.78, baseN.y + (frostNoise - 0.5) * 0.22) * uSeasonSnow;
+          col = mix(col, mix(vec3(0.75, 0.84, 0.94), vec3(0.96, 0.98, 1.0), cel), clamp(snowTop * 0.85, 0.0, 0.85));
+        }
+
         if (uEmissiveWarm > 0.5) {
-          float glowStrength = 0.45 + uWindowGlow * 1.55 + uLowSunWarmth * 0.45;
-          vec3 glow = vec3(1.0, 0.86, 0.52) * glowStrength;
-          col = mix(col, glow, clamp(0.45 + uWindowGlow * 0.55, 0.0, 1.0));
+          float glowStrength = 0.62 + uWindowGlow * 1.85 + uLowSunWarmth * 0.55;
+          vec3 glow = vec3(1.0, 0.84, 0.46) * glowStrength;
+          col = mix(col, glow, clamp(0.55 + uWindowGlow * 0.45, 0.0, 1.0));
         } else {
           vec3 ambientTint = computeLuminousAmbient(uSkyHorizon, uShadowTint, uSunColor, cel, uLowSunWarmth);
           col *= ambientTint;

@@ -5,9 +5,11 @@ import {
   CameraPresetId,
   DEFAULT_SHADER_SETTINGS,
   InteractionTool,
+  interpolateTimeOfDayPreset,
   LIGHTING_PRESETS,
   LightingMood,
   NavigationMode,
+  SeasonId,
   ShaderSettings,
 } from './scene/lightingPresets';
 import {
@@ -16,6 +18,8 @@ import {
   ModularAssetId,
   ModularCategoryId,
 } from './scene/modularCatalog';
+import { SavedPrefab } from './scene/builderHelpers';
+import { deletePrefab, listSavedPrefabs, savePrefab } from './scene/prefabStorage';
 import { SculptBrushMode } from './scene/terrainDeform';
 import { ShowcaseEngine, WorldStatsSnapshot } from './scene/ShowcaseEngine';
 import {
@@ -44,6 +48,19 @@ export default function App() {
     return new URLSearchParams(window.location.search).has('autostart');
   });
   const [mood, setMood] = useState<LightingMood>('noon');
+  const [season, setSeason] = useState<SeasonId>('summer');
+  const [timeOfDay, setTimeOfDay] = useState<number | null>(null);
+  const [growthStage, setGrowthStage] = useState<number>(1.0);
+  const [growthPlaying, setGrowthPlaying] = useState<boolean>(false);
+  const [prefabs, setPrefabs] = useState<SavedPrefab[]>(() => listSavedPrefabs());
+  const [selectedPrefabId, setSelectedPrefabId] = useState<string | null>(null);
+  const [selectedPropIds, setSelectedPropIds] = useState<string[]>([]);
+  const [marqueeRect, setMarqueeRect] = useState<{
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+  } | null>(null);
   const [cameraPreset, setCameraPreset] = useState<CameraPresetId>('overlook');
   const [navigationMode, setNavigationMode] = useState<NavigationMode>('walk');
   const [tool, setTool] = useState<InteractionTool>('explore');
@@ -105,6 +122,9 @@ export default function App() {
       mountEl,
       {
         mood: 'noon',
+        season: 'summer',
+        timeOfDay: null,
+        growthStage: 1.0,
         cameraPreset: 'overlook',
         navigationMode: 'walk',
         tool: 'explore',
@@ -112,6 +132,7 @@ export default function App() {
         brushRadius: 4.0,
         buildChoice: 'random',
         selectedAssetId: 'clay_brick',
+        selectedPrefabId: null,
         snapEnabled: true,
         gridStep: 0.5,
         propScale: 1.0,
@@ -125,8 +146,21 @@ export default function App() {
         onWebGLContextLost: (lost) => setContextLost(lost),
         onWorldStatsChange: (stats) => setWorldStats(stats),
         onStatusMessage: (msg) => showStatus(msg),
+        onSelectionChange: (ids) => setSelectedPropIds(ids),
+        onMarqueeChange: (rect) => setMarqueeRect(rect),
+        onEyedropAsset: (assetId, scale) => {
+          setSelectedAssetId(assetId);
+          setSelectedPrefabId(null);
+          setPropScale(clampPropScale(scale));
+          const def = getModularAssetDef(assetId);
+          if (def && def.category !== 'prefabs') {
+            setSelectedCategory(def.category);
+          }
+          setTool('build');
+        },
       }
     );
+    engine.setPrefabs(listSavedPrefabs());
     engineRef.current = engine;
 
     return () => {
@@ -138,10 +172,40 @@ export default function App() {
     };
   }, [showStatus]);
 
+  // Sync saved prefabs list to the running engine
+  useEffect(() => {
+    engineRef.current?.setPrefabs(prefabs);
+  }, [prefabs]);
+
+  // Animate sprout-to-bloom growth timelapse when enabled
+  useEffect(() => {
+    if (!growthPlaying) return;
+    let rafId = 0;
+    let last = performance.now();
+    const tick = (now: number) => {
+      const dt = Math.min(0.1, (now - last) / 1000);
+      last = now;
+      setGrowthStage((prev) => {
+        const next = prev + dt * 0.22;
+        if (next >= 1.0) {
+          setGrowthPlaying(false);
+          return 1.0;
+        }
+        return next;
+      });
+      rafId = window.requestAnimationFrame(tick);
+    };
+    rafId = window.requestAnimationFrame(tick);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [growthPlaying]);
+
   // Push reactive UI controls to the running engine without tearing down WebGL
   useEffect(() => {
     engineRef.current?.updateState({
       mood,
+      season,
+      timeOfDay,
+      growthStage,
       cameraPreset,
       navigationMode,
       tool,
@@ -149,6 +213,7 @@ export default function App() {
       brushRadius,
       buildChoice,
       selectedAssetId,
+      selectedPrefabId,
       snapEnabled,
       gridStep,
       propScale,
@@ -160,6 +225,9 @@ export default function App() {
     });
   }, [
     mood,
+    season,
+    timeOfDay,
+    growthStage,
     cameraPreset,
     navigationMode,
     tool,
@@ -167,6 +235,7 @@ export default function App() {
     brushRadius,
     buildChoice,
     selectedAssetId,
+    selectedPrefabId,
     snapEnabled,
     gridStep,
     propScale,
@@ -191,9 +260,27 @@ export default function App() {
   const handleMoodChange = useCallback((nextMood: LightingMood) => {
     const preset = LIGHTING_PRESETS[nextMood];
     setMood(nextMood);
+    setTimeOfDay(null);
     setSunElevation(preset.sunElevationDeg);
     setWindStrength(preset.defaultWind);
     setShader((prev) => ({ ...prev, cloudShadowDepth: preset.defaultCloudShadow }));
+  }, []);
+
+  const handleTimeOfDayChange = useCallback((hour: number | null) => {
+    setTimeOfDay(hour);
+    if (hour !== null) {
+      const preset = interpolateTimeOfDayPreset(hour);
+      setSunElevation(Math.round(preset.sunElevationDeg));
+    }
+  }, []);
+
+  const handleToggleGrowthPlay = useCallback(() => {
+    setGrowthPlaying((prev) => {
+      if (!prev) {
+        setGrowthStage((curr) => (curr >= 0.99 ? 0.0 : curr));
+      }
+      return !prev;
+    });
   }, []);
 
   const handleCameraPresetChange = useCallback((nextPreset: CameraPresetId) => {
@@ -217,12 +304,80 @@ export default function App() {
     engineRef.current?.redo();
   }, []);
 
+  const handleSelectCategory = useCallback((category: ModularCategoryId) => {
+    setSelectedCategory(category);
+    if (category !== 'prefabs') {
+      setSelectedPrefabId(null);
+    }
+  }, []);
+
   const handleSelectAsset = useCallback((assetId: ModularAssetId) => {
     setSelectedAssetId(assetId);
+    setSelectedPrefabId(null);
     const def = getModularAssetDef(assetId);
     if (def && def.kind !== 'prop' && def.structureChoice) {
       setBuildChoice(def.structureChoice);
     }
+  }, []);
+
+  const handleSelectPrefab = useCallback((id: string | null) => {
+    setSelectedPrefabId(id);
+    if (id) {
+      setTool('build');
+      setSelectedCategory('prefabs');
+    }
+  }, []);
+
+  const handleSavePrefab = useCallback(
+    (name: string): boolean => {
+      const engine = engineRef.current;
+      if (!engine) return false;
+      const created = engine.saveSelectionAsPrefab(name);
+      if (!created) return false;
+      const res = savePrefab(created);
+      if (!res.ok) {
+        showStatus(res.error);
+        return false;
+      }
+      setPrefabs(res.prefabs);
+      showStatus(`Saved prefab "${created.name}" (${created.parts.length} parts).`);
+      return true;
+    },
+    [showStatus]
+  );
+
+  const handleDeletePrefab = useCallback(
+    (id: string) => {
+      const next = deletePrefab(id);
+      setPrefabs(next);
+      setSelectedPrefabId((curr) => (curr === id ? null : curr));
+      showStatus('Deleted saved prefab.');
+    },
+    [showStatus]
+  );
+
+  const handleDuplicateSelection = useCallback(() => {
+    engineRef.current?.duplicateSelection();
+  }, []);
+
+  const handleDeleteSelection = useCallback(() => {
+    engineRef.current?.deleteSelection();
+  }, []);
+
+  const handleRotateSelection = useCallback((dir: -1 | 1) => {
+    engineRef.current?.rotateSelection(dir);
+  }, []);
+
+  const handleScaleSelection = useCallback((delta: number) => {
+    engineRef.current?.scaleSelection(delta);
+  }, []);
+
+  const handleEyedropSelection = useCallback(() => {
+    engineRef.current?.eyedropSelection();
+  }, []);
+
+  const handleClearSelection = useCallback(() => {
+    engineRef.current?.clearSelection();
   }, []);
 
   const handleStepRotation = useCallback((dir: -1 | 1) => {
@@ -403,16 +558,37 @@ export default function App() {
         engineRef.current?.unstuckWalker();
       } else if (e.key === 'z' || e.key === 'Z') {
         setTool('explore');
+      } else if (e.key === 'v' || e.key === 'V') {
+        setTool('select');
       } else if (e.key === 'x' || e.key === 'X') {
         setTool('sculpt');
-      } else if (e.key === 'c' || e.key === 'C') {
+      } else if (e.key === 'c' || e.key === 'C' || e.key === 'b' || e.key === 'B') {
         setTool('build');
-      } else if (e.key === 'v' || e.key === 'V') {
-        setTool('remove');
-      } else if ((e.key === 'q' || e.key === 'Q') && tool === 'build') {
-        engineRef.current?.stepBuildRotation(-1);
-      } else if ((e.key === 'e' || e.key === 'E') && tool === 'build') {
-        engineRef.current?.stepBuildRotation(1);
+      } else if (tool === 'select' && (e.key === 'Backspace' || e.key === 'Delete')) {
+        e.preventDefault();
+        engineRef.current?.deleteSelection();
+      } else if (tool === 'select' && (e.key === 'd' || e.key === 'D')) {
+        engineRef.current?.duplicateSelection();
+      } else if (tool === 'select' && (e.key === 'i' || e.key === 'I')) {
+        engineRef.current?.eyedropSelection();
+      } else if (tool === 'select' && e.key === 'ArrowLeft') {
+        e.preventDefault();
+        engineRef.current?.nudgeSelection(-gridStep, 0);
+      } else if (tool === 'select' && e.key === 'ArrowRight') {
+        e.preventDefault();
+        engineRef.current?.nudgeSelection(gridStep, 0);
+      } else if (tool === 'select' && e.key === 'ArrowUp') {
+        e.preventDefault();
+        engineRef.current?.nudgeSelection(0, -gridStep);
+      } else if (tool === 'select' && e.key === 'ArrowDown') {
+        e.preventDefault();
+        engineRef.current?.nudgeSelection(0, gridStep);
+      } else if (e.key === 'q' || e.key === 'Q') {
+        if (tool === 'build') engineRef.current?.stepBuildRotation(-1);
+        else if (tool === 'select') engineRef.current?.rotateSelection(-1);
+      } else if (e.key === 'e' || e.key === 'E') {
+        if (tool === 'build') engineRef.current?.stepBuildRotation(1);
+        else if (tool === 'select') engineRef.current?.rotateSelection(1);
       } else if (e.key === 'r' || e.key === 'R') {
         if (tool === 'build') {
           engineRef.current?.shuffleBuildPreview();
@@ -431,7 +607,7 @@ export default function App() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [tool, navigationMode, menuOpen, hasEnteredWorld]);
+  }, [tool, navigationMode, menuOpen, hasEnteredWorld, gridStep]);
 
   return (
     <main
@@ -439,6 +615,11 @@ export default function App() {
       data-menu-open={menuOpen ? 'true' : 'false'}
       data-island-preset={worldStats.islandPreset}
       data-mood={mood}
+      data-season={season}
+      data-time-of-day={timeOfDay !== null ? timeOfDay.toFixed(2) : ''}
+      data-growth={growthStage.toFixed(2)}
+      data-selected-count={selectedPropIds.length}
+      data-prefab-count={prefabs.length}
       data-camera={cameraPreset}
       data-nav={navigationMode}
       data-tool={tool}
@@ -472,6 +653,20 @@ export default function App() {
         data-testid="webgl-viewport"
         className="absolute inset-0 h-full w-full"
       />
+
+      {/* Marquee Box-Select Overlay */}
+      {marqueeRect && !menuOpen && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none fixed z-[20] rounded border border-sky-300/90 bg-sky-400/15"
+          style={{
+            left: marqueeRect.left,
+            top: marqueeRect.top,
+            width: marqueeRect.width,
+            height: marqueeRect.height,
+          }}
+        />
+      )}
 
       {/* YouTube Shorts 9:16 Vertical Framing Overlay */}
       {showShortsFrame && !menuOpen && <ShortsFrameOverlay showSafeZones={showSafeZones} />}
@@ -512,6 +707,13 @@ export default function App() {
       {!menuOpen && (
         <ShowcaseHud
           mood={mood}
+          season={season}
+          timeOfDay={timeOfDay}
+          growthStage={growthStage}
+          growthPlaying={growthPlaying}
+          prefabs={prefabs}
+          selectedPrefabId={selectedPrefabId}
+          selectedPropCount={selectedPropIds.length}
           cameraPreset={cameraPreset}
           navigationMode={navigationMode}
           tool={tool}
@@ -547,12 +749,25 @@ export default function App() {
           showShortsFrame={showShortsFrame}
           showSafeZones={showSafeZones}
           onMoodChange={handleMoodChange}
+          onSeasonChange={setSeason}
+          onTimeOfDayChange={handleTimeOfDayChange}
+          onGrowthStageChange={setGrowthStage}
+          onToggleGrowthPlay={handleToggleGrowthPlay}
+          onSelectPrefab={handleSelectPrefab}
+          onDeletePrefab={handleDeletePrefab}
+          onSavePrefab={handleSavePrefab}
+          onDuplicateSelection={handleDuplicateSelection}
+          onDeleteSelection={handleDeleteSelection}
+          onRotateSelection={handleRotateSelection}
+          onScaleSelection={handleScaleSelection}
+          onEyedropSelection={handleEyedropSelection}
+          onClearSelection={handleClearSelection}
           onCameraPresetChange={handleCameraPresetChange}
           onNavigationModeChange={setNavigationMode}
           onToolChange={setTool}
           onSculptModeChange={setSculptMode}
           onBrushRadiusChange={setBrushRadius}
-          onSelectCategory={setSelectedCategory}
+          onSelectCategory={handleSelectCategory}
           onSelectAsset={handleSelectAsset}
           onToggleSnap={() => setSnapEnabled((prev) => !prev)}
           onGridStepChange={setGridStep}

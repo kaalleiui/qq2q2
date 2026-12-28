@@ -11,9 +11,12 @@ import {
   CameraPresetId,
   DEFAULT_SHADER_SETTINGS,
   InteractionTool,
+  interpolateTimeOfDayPreset,
   LIGHTING_PRESETS,
   LightingMood,
   NavigationMode,
+  SEASON_PRESETS,
+  SeasonId,
   SHADER_DEBUG_INDEX,
   ShaderSettings,
   sunDirectionFromAngles,
@@ -94,7 +97,17 @@ import {
   stepPropRotation,
   WallOpening,
 } from './modularCatalog';
-import { buildModularProp, BuiltModularProp } from './modularAssetBuilder';
+import { buildModularProp, BuiltModularProp, createContactShadowTexture } from './modularAssetBuilder';
+import {
+  computeDragLinePlacements,
+  computeGrowthScaleFactor,
+  computeSmartSnap,
+  createPrefabFromProps,
+  instantiatePrefabAt,
+  isPointInMarquee,
+  LineStampPoint,
+  SavedPrefab,
+} from './builderHelpers';
 import {
   FLAT_ISLAND_ELEVATION,
   IslandPreset,
@@ -122,6 +135,9 @@ export interface WorldStatsSnapshot {
 
 export interface ShowcaseStateSnapshot {
   mood: LightingMood;
+  season: SeasonId;
+  timeOfDay: number | null;
+  growthStage: number;
   cameraPreset: CameraPresetId;
   navigationMode: NavigationMode;
   tool: InteractionTool;
@@ -129,6 +145,7 @@ export interface ShowcaseStateSnapshot {
   brushRadius: number;
   buildChoice: BuildCatalogChoice;
   selectedAssetId: ModularAssetId;
+  selectedPrefabId: string | null;
   snapEnabled: boolean;
   gridStep: 0.5 | 1.0;
   propScale: number;
@@ -143,6 +160,9 @@ export interface ShowcaseCallbacks {
   onWebGLContextLost?: (lost: boolean) => void;
   onWorldStatsChange?: (stats: WorldStatsSnapshot) => void;
   onStatusMessage?: (message: string) => void;
+  onSelectionChange?: (selectedIds: string[]) => void;
+  onMarqueeChange?: (rect: { left: number; top: number; width: number; height: number } | null) => void;
+  onEyedropAsset?: (assetId: ModularAssetId, scale: number) => void;
 }
 
 interface PlacedBuildingRuntime {
@@ -304,8 +324,27 @@ export class ShowcaseEngine {
   private bridgeGhost: BuiltStoneBridge | null = null;
   private bridgeAnchor: { x: number; z: number } | null = null;
   private hoveredRemoveId: string | null = null;
-  private lastPropHover: { x: number; y: number; z: number; valid: boolean } | null = null;
+  private lastPropHover: { x: number; y: number; z: number; rotationY: number; valid: boolean } | null = null;
   private lastCarveHover: WallCarveHoverTarget | null = null;
+
+  // Selection, Move, Marquee, Drag-Draw & Custom Prefab state
+  private readonly selectionGroup: THREE.Group;
+  private readonly dragDrawGhostGroup: THREE.Group;
+  private readonly selectedPropIds = new Set<string>();
+  private activePrefabs: SavedPrefab[] = [];
+  private prefabGhostGroup: THREE.Group | null = null;
+  private prefabGhostKey = '';
+  private isMoveDragging = false;
+  private moveStartGround: { x: number; z: number } | null = null;
+  private moveStartOrigins = new Map<string, { x: number; y: number; z: number }>();
+  private moveUndoSnapshot: EngineUndoSnapshot | null = null;
+  private moveChanged = false;
+  private marqueeStart: { x: number; y: number } | null = null;
+  private isDragDrawing = false;
+  private dragDrawStart: { x: number; y: number; z: number } | null = null;
+  private dragDrawPoints: LineStampPoint[] = [];
+  private dragDrawGhostKey = '';
+  private readonly contactShadowMat: THREE.MeshBasicMaterial | null;
 
   private readonly dirtBurstMesh: THREE.InstancedMesh;
   private readonly dirtParticles: DirtParticle[] = [];
@@ -557,6 +596,27 @@ export class ShowcaseEngine {
     this.previewGroup = new THREE.Group();
     this.previewGroup.name = 'InteractiveToolPreviews';
 
+    this.selectionGroup = new THREE.Group();
+    this.selectionGroup.name = 'SelectionHighlights';
+    this.previewGroup.add(this.selectionGroup);
+
+    this.dragDrawGhostGroup = new THREE.Group();
+    this.dragDrawGhostGroup.name = 'DragDrawLineGhosts';
+    this.previewGroup.add(this.dragDrawGhostGroup);
+
+    const shadowTex = createContactShadowTexture();
+    this.contactShadowMat = shadowTex
+      ? new THREE.MeshBasicMaterial({
+          map: shadowTex,
+          transparent: true,
+          opacity: 0.72,
+          depthWrite: false,
+          polygonOffset: true,
+          polygonOffsetFactor: -1,
+          polygonOffsetUnits: -1,
+        })
+      : null;
+
     this.snapGridHelper = new THREE.GridHelper(6, 6, 0x38bdf8, 0x94a3b8);
     const gridMat = this.snapGridHelper.material as THREE.Material;
     gridMat.transparent = true;
@@ -734,6 +794,72 @@ export class ShowcaseEngine {
           this.lastSculptWorldPos = null;
           this.applyContinuousSculptAt(pt, e.shiftKey);
         }
+        return;
+      }
+
+      // Select Tool: click prop to select/move, drag empty space for marquee box-select
+      if (this.state.tool === 'select' && this.state.navigationMode === 'orbit') {
+        const hitProp = this.raycastPlacedProp(e.clientX, e.clientY);
+        if (hitProp) {
+          if (e.shiftKey) {
+            if (this.selectedPropIds.has(hitProp.record.id)) {
+              this.selectedPropIds.delete(hitProp.record.id);
+            } else {
+              this.selectedPropIds.add(hitProp.record.id);
+            }
+            this.syncSelectionHighlights();
+            this.emitSelectionChange();
+            return;
+          }
+          if (!this.selectedPropIds.has(hitProp.record.id)) {
+            this.selectedPropIds.clear();
+            this.selectedPropIds.add(hitProp.record.id);
+            this.syncSelectionHighlights();
+            this.emitSelectionChange();
+          }
+          const groundPt = this.raycastHorizontalPlaneAtY(e.clientX, e.clientY, hitProp.record.y);
+          if (groundPt) {
+            this.isMoveDragging = true;
+            this.moveStartGround = { x: groundPt.x, z: groundPt.z };
+            this.moveStartOrigins.clear();
+            for (const id of this.selectedPropIds) {
+              const pr = this.placedProps.find((p) => p.record.id === id);
+              if (pr) {
+                this.moveStartOrigins.set(id, { x: pr.record.x, y: pr.record.y, z: pr.record.z });
+              }
+            }
+            this.moveUndoSnapshot = this.captureUndoSnapshot();
+            this.moveChanged = false;
+          }
+          return;
+        }
+        // Dragging on empty space starts marquee box selection
+        if (!e.shiftKey && this.selectedPropIds.size > 0) {
+          this.selectedPropIds.clear();
+          this.syncSelectionHighlights();
+          this.emitSelectionChange();
+        }
+        this.marqueeStart = { x: e.clientX, y: e.clientY };
+        this.callbacks.onMarqueeChange?.(null);
+        return;
+      }
+
+      // Build Tool: start drag-to-draw line for walls, floors, fences, hedges, stone paths
+      if (
+        this.state.tool === 'build' &&
+        this.state.navigationMode === 'orbit' &&
+        !this.state.selectedPrefabId
+      ) {
+        const assetDef = getModularAssetDef(this.state.selectedAssetId);
+        if (assetDef && assetDef.dragDraw && assetDef.kind === 'prop') {
+          const hit = this.raycastPropPlacement(e.clientX, e.clientY);
+          if (hit && hit.valid) {
+            this.isDragDrawing = true;
+            this.dragDrawStart = { x: hit.x, y: hit.y, z: hit.z };
+            this.dragDrawPoints = [{ x: hit.x, z: hit.z, rotationY: hit.rotationY }];
+            this.updateDragDrawGhosts(assetDef);
+          }
+        }
       }
     };
 
@@ -760,6 +886,75 @@ export class ShowcaseEngine {
         return;
       }
 
+      // Select Tool: live drag-move of selected props
+      if (this.isMoveDragging && this.moveStartGround) {
+        const firstOrigin = this.moveStartOrigins.values().next().value;
+        if (!firstOrigin) return;
+        const cur = this.raycastHorizontalPlaneAtY(e.clientX, e.clientY, firstOrigin.y);
+        if (!cur) return;
+        let dx = cur.x - this.moveStartGround.x;
+        let dz = cur.z - this.moveStartGround.z;
+        if (this.state.snapEnabled) {
+          const step = this.state.gridStep;
+          dx = Math.round(dx / step) * step;
+          dz = Math.round(dz / step) * step;
+        }
+        if (Math.abs(dx) > 0.01 || Math.abs(dz) > 0.01) {
+          this.moveChanged = true;
+        }
+        for (const [id, orig] of this.moveStartOrigins.entries()) {
+          const pr = this.placedProps.find((p) => p.record.id === id);
+          if (!pr) continue;
+          const nx = orig.x + dx;
+          const nz = orig.z + dz;
+          const groundDelta =
+            this.deformer.heightAt(nx, nz) - this.deformer.heightAt(orig.x, orig.z);
+          pr.record.x = nx;
+          pr.record.z = nz;
+          pr.record.y = orig.y + groundDelta;
+          pr.built.group.position.set(pr.record.x, pr.record.y, pr.record.z);
+        }
+        this.syncSelectionHighlights();
+        return;
+      }
+
+      // Select Tool: live marquee box rectangle update
+      if (this.marqueeStart) {
+        const rect = this.renderer.domElement.getBoundingClientRect();
+        const x1 = Math.max(0, Math.min(rect.width, this.marqueeStart.x - rect.left));
+        const y1 = Math.max(0, Math.min(rect.height, this.marqueeStart.y - rect.top));
+        const x2 = Math.max(0, Math.min(rect.width, e.clientX - rect.left));
+        const y2 = Math.max(0, Math.min(rect.height, e.clientY - rect.top));
+        this.callbacks.onMarqueeChange?.({
+          left: Math.min(x1, x2),
+          top: Math.min(y1, y2),
+          width: Math.abs(x2 - x1),
+          height: Math.abs(y2 - y1),
+        });
+        return;
+      }
+
+      // Build Tool: live drag-to-draw line chain update
+      if (this.isDragDrawing && this.dragDrawStart) {
+        const assetDef = getModularAssetDef(this.state.selectedAssetId);
+        if (assetDef && assetDef.dragDraw) {
+          const cur = this.raycastHorizontalPlaneAtY(e.clientX, e.clientY, this.dragDrawStart.y);
+          if (cur) {
+            const stepSize = Math.max(0.5, assetDef.width * this.state.propScale);
+            this.dragDrawPoints = computeDragLinePlacements(
+              this.dragDrawStart.x,
+              this.dragDrawStart.z,
+              cur.x,
+              cur.z,
+              stepSize,
+              24
+            );
+            this.updateDragDrawGhosts(assetDef);
+          }
+        }
+        return;
+      }
+
       // Live hover previews in Sculpt / Build / Remove modes
       if (this.state.tool === 'sculpt') {
         const pt = this.raycastTerrainAtScreenPoint(e.clientX, e.clientY);
@@ -770,6 +965,12 @@ export class ShowcaseEngine {
           this.brushRing.visible = false;
         }
       } else if (this.state.tool === 'build') {
+        if (this.state.selectedPrefabId) {
+          this.hideBuildPreviews();
+          this.updatePrefabPreviewAtScreenPoint(e.clientX, e.clientY);
+          return;
+        }
+        this.hidePrefabPreview();
         const assetDef = getModularAssetDef(this.state.selectedAssetId);
         if (assetDef && (assetDef.kind === 'prop' || assetDef.kind === 'carve')) {
           this.updateModularPropPreviewAtScreenPoint(e.clientX, e.clientY);
@@ -799,6 +1000,49 @@ export class ShowcaseEngine {
         return;
       }
 
+      if (this.isMoveDragging && e.button === 0) {
+        this.isMoveDragging = false;
+        if (this.moveChanged && this.moveUndoSnapshot) {
+          this.undoStack.push(this.moveUndoSnapshot);
+          this.hasUnsavedChanges = true;
+          this.syncCollidersAndSmoke();
+          this.emitWorldStats();
+          this.notifyStatus(`Moved ${this.selectedPropIds.size} item(s).`);
+        }
+        this.moveStartGround = null;
+        this.moveUndoSnapshot = null;
+        this.moveChanged = false;
+        this.pointerDownPos = null;
+        return;
+      }
+
+      if (this.marqueeStart && e.button === 0) {
+        const ms = this.marqueeStart;
+        this.marqueeStart = null;
+        this.callbacks.onMarqueeChange?.(null);
+        if (Math.hypot(e.clientX - ms.x, e.clientY - ms.y) > 8) {
+          this.selectPropsInMarquee(ms.x, ms.y, e.clientX, e.clientY, e.shiftKey);
+        }
+        this.pointerDownPos = null;
+        return;
+      }
+
+      if (this.isDragDrawing && e.button === 0) {
+        const startY = this.dragDrawStart?.y ?? FLAT_ISLAND_ELEVATION;
+        const points = this.dragDrawPoints;
+        this.isDragDrawing = false;
+        this.dragDrawStart = null;
+        this.dragDrawPoints = [];
+        this.clearDragDrawGhosts();
+        this.pointerDownPos = null;
+        if (points.length > 1) {
+          this.commitDragDrawLine(points, startY);
+        } else {
+          this.handleBuildClickAtScreenPoint(e.clientX, e.clientY);
+        }
+        return;
+      }
+
       if (!this.pointerDownPos || e.button !== 0) return;
       const moveDist = Math.hypot(
         e.clientX - this.pointerDownPos.x,
@@ -816,7 +1060,11 @@ export class ShowcaseEngine {
             this.placeWaterSpringAtScreenPoint(e.clientX, e.clientY);
           }
         } else if (this.state.tool === 'build') {
-          this.handleBuildClickAtScreenPoint(e.clientX, e.clientY);
+          if (this.state.selectedPrefabId) {
+            this.stampActivePrefabAtScreenPoint(e.clientX, e.clientY);
+          } else {
+            this.handleBuildClickAtScreenPoint(e.clientX, e.clientY);
+          }
         } else if (this.state.tool === 'remove') {
           this.removeStructureAtScreenPoint(e.clientX, e.clientY);
         } else if (this.state.tool === 'explore') {
@@ -937,8 +1185,17 @@ export class ShowcaseEngine {
   }
 
   private updateInteractionModeControls(): void {
-    // Remap OrbitControls mouse buttons cleanly in Sculpt Mode so Left-Drag sculpts and Right-Drag rotates!
-    if (this.state.tool === 'sculpt' && this.state.navigationMode === 'orbit') {
+    const assetDef = getModularAssetDef(this.state.selectedAssetId);
+    const isDragDrawAsset =
+      this.state.tool === 'build' &&
+      !this.state.selectedPrefabId &&
+      Boolean(assetDef?.dragDraw && assetDef.kind === 'prop');
+
+    // Remap OrbitControls mouse buttons so Left-Drag sculpts / selects / drag-draws and Right-Drag rotates!
+    if (
+      this.state.navigationMode === 'orbit' &&
+      (this.state.tool === 'sculpt' || this.state.tool === 'select' || isDragDrawAsset)
+    ) {
       this.controls.mouseButtons = {
         LEFT: null as unknown as THREE.MOUSE,
         MIDDLE: THREE.MOUSE.PAN,
@@ -956,7 +1213,15 @@ export class ShowcaseEngine {
       this.renderer.domElement.style.cursor = 'cell';
       this.brushRingMat.color.setHex(sculptRingColor(this.state.sculptMode));
       this.hideBuildPreviews();
+      this.hidePrefabPreview();
       this.removeRing.visible = false;
+    } else if (this.state.tool === 'select') {
+      this.renderer.domElement.style.cursor = 'default';
+      this.brushRing.visible = false;
+      this.hideBuildPreviews();
+      this.hidePrefabPreview();
+      this.removeRing.visible = false;
+      this.syncSelectionHighlights();
     } else if (this.state.tool === 'build') {
       this.renderer.domElement.style.cursor = 'copy';
       this.brushRing.visible = false;
@@ -965,11 +1230,16 @@ export class ShowcaseEngine {
       this.renderer.domElement.style.cursor = 'pointer';
       this.brushRing.visible = false;
       this.hideBuildPreviews();
+      this.hidePrefabPreview();
     } else {
       this.renderer.domElement.style.cursor = 'grab';
       this.brushRing.visible = false;
       this.hideBuildPreviews();
+      this.hidePrefabPreview();
       this.removeRing.visible = false;
+    }
+    if (this.state.tool !== 'select') {
+      this.clearSelectionVisualsOnly();
     }
   }
 
@@ -1154,12 +1424,28 @@ export class ShowcaseEngine {
     this.placedBridges.length = 0;
   }
 
+  private attachContactShadow(built: BuiltModularProp, def: ModularAssetDef): void {
+    if (!this.contactShadowMat) return;
+    // Skip ultra-flat tiles/rugs/floors and thin walls
+    if (def.height < 0.22 || def.canCarve || def.id === 'water_channel' || def.id === 'wooden_dock') return;
+    const rad = Math.max(0.55, Math.max(def.width, def.depth) * 0.72);
+    const disc = new THREE.Mesh(new THREE.PlaneGeometry(rad * 2, rad * 2), this.contactShadowMat);
+    disc.rotation.x = -Math.PI / 2;
+    disc.position.y = 0.022;
+    disc.userData.isContactShadow = true;
+    disc.renderOrder = 1;
+    built.group.add(disc);
+  }
+
   private clearPlacedProps(): void {
     for (const item of this.placedProps) {
       this.propsGroup.remove(item.built.group);
       this.disposeObjectTree(item.built.group);
     }
     this.placedProps.length = 0;
+    this.selectedPropIds.clear();
+    this.clearSelectionVisualsOnly();
+    this.emitSelectionChange();
   }
 
   private rebuildPropsFromRecords(records: SavedPropRecord[]): void {
@@ -1175,9 +1461,11 @@ export class ShowcaseEngine {
         cloned.openings ?? [],
         Boolean(cloned.isOpen)
       );
+      this.attachContactShadow(built, def);
       built.group.position.set(cloned.x, cloned.y, cloned.z);
       built.group.rotation.y = cloned.rotationY;
-      built.group.scale.setScalar(cloned.scale);
+      const gScale = computeGrowthScaleFactor(def.id, this.state.growthStage);
+      built.group.scale.setScalar(cloned.scale * gScale);
       built.group.userData.propId = cloned.id;
       built.group.traverse((child) => {
         child.userData.propId = cloned.id;
@@ -1200,9 +1488,11 @@ export class ShowcaseEngine {
       rec.openings ?? [],
       Boolean(rec.isOpen)
     );
+    this.attachContactShadow(built, def);
     built.group.position.set(rec.x, rec.y, rec.z);
     built.group.rotation.y = rec.rotationY;
-    built.group.scale.setScalar(rec.scale);
+    const gScale = computeGrowthScaleFactor(def.id, this.state.growthStage);
+    built.group.scale.setScalar(rec.scale * gScale);
     built.group.userData.propId = rec.id;
     built.group.traverse((child) => {
       child.userData.propId = rec.id;
@@ -1583,7 +1873,7 @@ export class ShowcaseEngine {
   private raycastPropPlacement(
     clientX: number,
     clientY: number
-  ): { x: number; y: number; z: number; valid: boolean } | null {
+  ): { x: number; y: number; z: number; rotationY: number; valid: boolean } | null {
     const rect = this.renderer.domElement.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return null;
 
@@ -1621,7 +1911,9 @@ export class ShowcaseEngine {
 
     let targetX = snapped.x;
     let targetZ = snapped.z;
+    let targetRotY = this.buildRotationY;
     let y = this.deformer.heightAt(targetX, targetZ);
+    let sideFaceSnapped = false;
 
     if (support) {
       const supportDef = getModularAssetDef(support.record.assetId);
@@ -1639,7 +1931,6 @@ export class ShowcaseEngine {
       }
 
       if (isSideFace && placingDef && placingDef.kind === 'prop') {
-        // Flush-snap cleanly against the side face along the rotated bounding half-extent
         const cosR = Math.abs(Math.cos(this.buildRotationY));
         const sinR = Math.abs(Math.sin(this.buildRotationY));
         const halfW = placingDef.width * 0.5 * this.state.propScale;
@@ -1652,8 +1943,8 @@ export class ShowcaseEngine {
         targetX = hit.point.x + horizNx * pushDist;
         targetZ = hit.point.z + horizNz * pushDist;
         y = this.deformer.heightAt(targetX, targetZ);
+        sideFaceSnapped = true;
       } else if (supportDef && supportDef.canStackOn) {
-        // Hovering top face of a stackable block: stack cleanly on top
         if (!this.state.snapEnabled) {
           targetX = hit.point.x;
           targetZ = hit.point.z;
@@ -1667,8 +1958,28 @@ export class ShowcaseEngine {
       }
     }
 
+    // Smart corner/inline wall joining & roof/gable/chimney top-of-wall snapping
+    if (placingDef && !sideFaceSnapped && this.placedProps.length > 0 && (placingDef.canCarve || placingDef.isRoofSnap)) {
+      const smart = computeSmartSnap(
+        placingDef,
+        targetX,
+        y,
+        targetZ,
+        targetRotY,
+        this.state.propScale,
+        this.placedProps.map((p) => ({ ...p.record, assetId: p.record.assetId as ModularAssetId })),
+        getModularAssetDef
+      );
+      if (smart.snappedKind !== 'none') {
+        targetX = smart.x;
+        y = smart.y;
+        targetZ = smart.z;
+        targetRotY = smart.rotationY;
+      }
+    }
+
     const valid = y >= WATER_LEVEL + 0.15 && Math.abs(targetX) <= 84 && Math.abs(targetZ) <= 84;
-    return { x: targetX, y, z: targetZ, valid };
+    return { x: targetX, y, z: targetZ, rotationY: targetRotY, valid };
   }
 
   private ensureCarveGhost(target: WallCarveHoverTarget): void {
@@ -1812,7 +2123,7 @@ export class ShowcaseEngine {
     this.ensurePropGhost(assetDef.id, res.valid);
     if (this.propGhostGroup) {
       this.propGhostGroup.position.set(res.x, res.y, res.z);
-      this.propGhostGroup.rotation.y = this.buildRotationY;
+      this.propGhostGroup.rotation.y = res.rotationY;
       this.propGhostGroup.scale.setScalar(this.state.propScale);
       this.propGhostGroup.visible = true;
     }
@@ -1886,15 +2197,17 @@ export class ShowcaseEngine {
       x: res.x,
       y: res.y,
       z: res.z,
-      rotationY: this.buildRotationY,
+      rotationY: res.rotationY,
       scale: clampPropScale(this.state.propScale),
       seed: this.buildPreviewSeed + this.propCounter * 19,
     };
 
     const built = buildModularProp(assetDef.id, this.uniforms, rec.seed);
+    this.attachContactShadow(built, assetDef);
     built.group.position.set(rec.x, rec.y, rec.z);
     built.group.rotation.y = rec.rotationY;
-    built.group.scale.setScalar(rec.scale * 0.25);
+    const gScale = computeGrowthScaleFactor(assetDef.id, this.state.growthStage);
+    built.group.scale.setScalar(rec.scale * gScale * 0.25);
     built.group.userData.propId = rec.id;
     built.group.traverse((child) => {
       child.userData.propId = rec.id;
@@ -1907,6 +2220,337 @@ export class ShowcaseEngine {
     this.syncCollidersAndSmoke();
     this.emitWorldStats();
     this.notifyStatus(`Placed ${assetDef.label}.`);
+  }
+
+  // --- Select, Move, Marquee, Drag-Draw & Custom Prefab Helpers ---
+
+  private emitSelectionChange(): void {
+    this.callbacks.onSelectionChange?.(Array.from(this.selectedPropIds));
+  }
+
+  private clearSelectionVisualsOnly(): void {
+    while (this.selectionGroup.children.length > 0) {
+      const child = this.selectionGroup.children[0];
+      this.selectionGroup.remove(child);
+      this.disposeObjectTree(child);
+    }
+  }
+
+  private syncSelectionHighlights(): void {
+    this.clearSelectionVisualsOnly();
+    if (this.state.tool !== 'select' || this.selectedPropIds.size === 0) return;
+    const lineMat = new THREE.LineBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.95 });
+    const meshBox = new THREE.Box3();
+    const box = new THREE.Box3();
+    const size = new THREE.Vector3();
+    const center = new THREE.Vector3();
+    for (const id of this.selectedPropIds) {
+      const pr = this.placedProps.find((p) => p.record.id === id);
+      if (!pr) continue;
+      pr.built.group.updateWorldMatrix(true, true);
+      box.makeEmpty();
+      pr.built.group.traverse((obj) => {
+        if (!(obj as THREE.Mesh).isMesh) return;
+        if (obj.userData?.isContactShadow || obj.userData?.isGlowHalo) return;
+        meshBox.setFromObject(obj);
+        if (!meshBox.isEmpty()) box.union(meshBox);
+      });
+      if (box.isEmpty()) continue;
+      box.getSize(size);
+      box.getCenter(center);
+      const boxGeo = new THREE.BoxGeometry(size.x + 0.06, size.y + 0.04, size.z + 0.06);
+      const wire = new THREE.LineSegments(new THREE.EdgesGeometry(boxGeo), lineMat.clone());
+      boxGeo.dispose();
+      wire.position.copy(center);
+      this.selectionGroup.add(wire);
+    }
+    lineMat.dispose();
+  }
+
+  private raycastPlacedProp(clientX: number, clientY: number): PlacedPropRuntime | null {
+    if (this.placedProps.length === 0) return null;
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    _pointerNdc.set(
+      ((clientX - rect.left) / rect.width) * 2 - 1,
+      -((clientY - rect.top) / rect.height) * 2 + 1
+    );
+    _raycaster.setFromCamera(_pointerNdc, this.camera);
+    const hits = _raycaster.intersectObjects([this.propsGroup], true);
+    for (const h of hits) {
+      if (h.object.userData?.isContactShadow || h.object.userData?.isGlowHalo) continue;
+      const propId = h.object.userData?.propId as string | undefined;
+      if (propId) {
+        return this.placedProps.find((p) => p.record.id === propId) ?? null;
+      }
+    }
+    return null;
+  }
+
+  private raycastHorizontalPlaneAtY(
+    clientX: number,
+    clientY: number,
+    planeY: number
+  ): THREE.Vector3 | null {
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    _pointerNdc.set(
+      ((clientX - rect.left) / rect.width) * 2 - 1,
+      -((clientY - rect.top) / rect.height) * 2 + 1
+    );
+    _raycaster.setFromCamera(_pointerNdc, this.camera);
+    const plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), -planeY);
+    const out = new THREE.Vector3();
+    return _raycaster.ray.intersectPlane(plane, out) ? out : null;
+  }
+
+  private selectPropsInMarquee(
+    x1: number,
+    y1: number,
+    x2: number,
+    y2: number,
+    additive: boolean
+  ): void {
+    if (!additive) this.selectedPropIds.clear();
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    const projected = new THREE.Vector3();
+    for (const pr of this.placedProps) {
+      projected.set(pr.record.x, pr.record.y + pr.built.height * 0.4 * pr.record.scale, pr.record.z);
+      projected.project(this.camera);
+      if (projected.z < -1 || projected.z > 1) continue;
+      const sx = rect.left + (projected.x * 0.5 + 0.5) * rect.width;
+      const sy = rect.top + (-projected.y * 0.5 + 0.5) * rect.height;
+      if (isPointInMarquee(sx, sy, x1, y1, x2, y2)) {
+        this.selectedPropIds.add(pr.record.id);
+      }
+    }
+    this.syncSelectionHighlights();
+    this.emitSelectionChange();
+    if (this.selectedPropIds.size > 0) {
+      this.notifyStatus(`Selected ${this.selectedPropIds.size} item(s).`);
+    }
+  }
+
+  private clearDragDrawGhosts(): void {
+    while (this.dragDrawGhostGroup.children.length > 0) {
+      const c = this.dragDrawGhostGroup.children[0];
+      this.dragDrawGhostGroup.remove(c);
+      this.disposeObjectTree(c);
+    }
+    this.dragDrawGhostKey = '';
+  }
+
+  private updateDragDrawGhosts(assetDef: ModularAssetDef): void {
+    const key = `${assetDef.id}-${this.dragDrawPoints.length}-${this.dragDrawPoints[0]?.rotationY.toFixed(2)}`;
+    if (key !== this.dragDrawGhostKey) {
+      this.clearDragDrawGhosts();
+      this.dragDrawGhostKey = key;
+      const geo = new THREE.BoxGeometry(
+        assetDef.width * this.state.propScale,
+        assetDef.height * this.state.propScale,
+        assetDef.depth * this.state.propScale
+      );
+      const mat = new THREE.MeshBasicMaterial({
+        color: 0x38bdf8,
+        transparent: true,
+        opacity: 0.42,
+        depthWrite: false,
+      });
+      for (const pt of this.dragDrawPoints) {
+        const mesh = new THREE.Mesh(geo.clone(), mat.clone());
+        mesh.position.set(
+          pt.x,
+          this.deformer.heightAt(pt.x, pt.z) + assetDef.height * this.state.propScale * 0.5,
+          pt.z
+        );
+        mesh.rotation.y = pt.rotationY;
+        this.dragDrawGhostGroup.add(mesh);
+      }
+      geo.dispose();
+      mat.dispose();
+    } else {
+      for (let i = 0; i < this.dragDrawPoints.length; i++) {
+        const pt = this.dragDrawPoints[i];
+        const child = this.dragDrawGhostGroup.children[i];
+        if (!child) continue;
+        child.position.set(
+          pt.x,
+          this.deformer.heightAt(pt.x, pt.z) + assetDef.height * this.state.propScale * 0.5,
+          pt.z
+        );
+        child.rotation.y = pt.rotationY;
+      }
+    }
+  }
+
+  private commitDragDrawLine(points: LineStampPoint[], _baseY: number): void {
+    const assetDef = getModularAssetDef(this.state.selectedAssetId);
+    if (!assetDef || assetDef.kind !== 'prop') return;
+    if (this.placedProps.length + points.length > MAX_SAVED_PROPS) {
+      this.notifyStatus(`Prop limit reached (${MAX_SAVED_PROPS}).`);
+      return;
+    }
+    const before = this.captureUndoSnapshot();
+    this.undoStack.push(before);
+    const scale = clampPropScale(this.state.propScale);
+    for (const pt of points) {
+      const y = this.deformer.heightAt(pt.x, pt.z);
+      if (y < WATER_LEVEL + 0.15) continue;
+      this.propCounter += 1;
+      const rec: SavedPropRecord = {
+        id: `prop-${this.propCounter}-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+        assetId: assetDef.id,
+        x: pt.x,
+        y,
+        z: pt.z,
+        rotationY: pt.rotationY,
+        scale,
+        seed: this.buildPreviewSeed + this.propCounter * 19,
+      };
+      const built = buildModularProp(assetDef.id, this.uniforms, rec.seed);
+      this.attachContactShadow(built, assetDef);
+      built.group.position.set(rec.x, rec.y, rec.z);
+      built.group.rotation.y = rec.rotationY;
+      const gScale = computeGrowthScaleFactor(assetDef.id, this.state.growthStage);
+      built.group.scale.setScalar(rec.scale * gScale * 0.35);
+      built.group.userData.propId = rec.id;
+      built.group.traverse((child) => {
+        child.userData.propId = rec.id;
+      });
+      this.propsGroup.add(built.group);
+      this.placedProps.push({ record: rec, built, popAge: 0 });
+    }
+    this.hasUnsavedChanges = true;
+    this.syncCollidersAndSmoke();
+    this.emitWorldStats();
+    this.notifyStatus(`Placed ${points.length} ${assetDef.label} segments.`);
+  }
+
+  private hidePrefabPreview(): void {
+    if (this.prefabGhostGroup) this.prefabGhostGroup.visible = false;
+  }
+
+  private disposePrefabGhost(): void {
+    if (!this.prefabGhostGroup) return;
+    this.previewGroup.remove(this.prefabGhostGroup);
+    this.disposeObjectTree(this.prefabGhostGroup);
+    this.prefabGhostGroup = null;
+    this.prefabGhostKey = '';
+  }
+
+  private ensurePrefabGhost(prefab: SavedPrefab): void {
+    if (this.prefabGhostGroup && this.prefabGhostKey === prefab.id) return;
+    this.disposePrefabGhost();
+    const grp = new THREE.Group();
+    const mat = new THREE.MeshBasicMaterial({
+      color: 0x38bdf8,
+      transparent: true,
+      opacity: 0.45,
+      depthWrite: false,
+    });
+    for (const part of prefab.parts) {
+      const def = getModularAssetDef(part.assetId);
+      if (!def || def.kind !== 'prop') continue;
+      const built = buildModularProp(def.id, this.uniforms, part.seed, part.openings ?? [], Boolean(part.isOpen));
+      built.group.position.set(part.dx, part.dy, part.dz);
+      built.group.rotation.y = part.rotationY;
+      built.group.scale.setScalar(part.scale);
+      built.group.traverse((c) => {
+        if ((c as THREE.Mesh).isMesh) {
+          const m = c as THREE.Mesh;
+          m.material = mat;
+          m.castShadow = false;
+          m.receiveShadow = false;
+        }
+      });
+      grp.add(built.group);
+    }
+    this.prefabGhostGroup = grp;
+    this.prefabGhostKey = prefab.id;
+    this.previewGroup.add(grp);
+  }
+
+  private updatePrefabPreviewAtScreenPoint(clientX: number, clientY: number): void {
+    const prefab = this.activePrefabs.find((p) => p.id === this.state.selectedPrefabId);
+    if (!prefab) {
+      this.hidePrefabPreview();
+      return;
+    }
+    const pt = this.raycastTerrainAtScreenPoint(clientX, clientY);
+    if (!pt) {
+      this.hidePrefabPreview();
+      return;
+    }
+    this.ensurePrefabGhost(prefab);
+    const snapped = snapPlacementPoint(pt.x, pt.z, this.state.snapEnabled, this.state.gridStep);
+    const y = this.deformer.heightAt(snapped.x, snapped.z);
+    if (this.prefabGhostGroup) {
+      this.prefabGhostGroup.position.set(snapped.x, y, snapped.z);
+      this.prefabGhostGroup.rotation.y = this.buildRotationY;
+      this.prefabGhostGroup.scale.setScalar(this.state.propScale);
+      this.prefabGhostGroup.visible = true;
+    }
+  }
+
+  private stampActivePrefabAtScreenPoint(clientX: number, clientY: number): void {
+    const prefab = this.activePrefabs.find((p) => p.id === this.state.selectedPrefabId);
+    if (!prefab) return;
+    if (this.placedProps.length + prefab.parts.length > MAX_SAVED_PROPS) {
+      this.notifyStatus(`Prop limit reached (${MAX_SAVED_PROPS}).`);
+      return;
+    }
+    const pt = this.raycastTerrainAtScreenPoint(clientX, clientY);
+    if (!pt) return;
+    const snapped = snapPlacementPoint(pt.x, pt.z, this.state.snapEnabled, this.state.gridStep);
+    const y = this.deformer.heightAt(snapped.x, snapped.z);
+    if (y < WATER_LEVEL + 0.15) {
+      this.notifyStatus('Stamp prefabs on dry land.');
+      return;
+    }
+    const before = this.captureUndoSnapshot();
+    this.undoStack.push(before);
+    const placements = instantiatePrefabAt(
+      prefab,
+      snapped.x,
+      y,
+      snapped.z,
+      this.buildRotationY,
+      this.state.propScale,
+      `prop-${Date.now()}`
+    );
+    for (const p of placements) {
+      const def = getModularAssetDef(p.assetId);
+      if (!def || def.kind !== 'prop') continue;
+      this.propCounter += 1;
+      const rec: SavedPropRecord = {
+        id: `prop-${this.propCounter}-${Math.floor(Math.random() * 10000)}`,
+        assetId: def.id,
+        x: p.x,
+        y: p.y,
+        z: p.z,
+        rotationY: p.rotationY,
+        scale: clampPropScale(p.scale),
+        seed: p.seed,
+        openings: p.openings,
+        isOpen: p.isOpen,
+      };
+      const built = buildModularProp(def.id, this.uniforms, rec.seed, rec.openings ?? [], Boolean(rec.isOpen));
+      this.attachContactShadow(built, def);
+      built.group.position.set(rec.x, rec.y, rec.z);
+      built.group.rotation.y = rec.rotationY;
+      const gScale = computeGrowthScaleFactor(def.id, this.state.growthStage);
+      built.group.scale.setScalar(rec.scale * gScale * 0.35);
+      built.group.userData.propId = rec.id;
+      built.group.traverse((c) => {
+        c.userData.propId = rec.id;
+      });
+      this.propsGroup.add(built.group);
+      this.placedProps.push({ record: rec, built, popAge: 0 });
+    }
+    this.hasUnsavedChanges = true;
+    this.syncCollidersAndSmoke();
+    this.emitWorldStats();
+    this.notifyStatus(`Stamped prefab "${prefab.name}" (${placements.length} parts).`);
   }
 
   private hideBuildPreviews(): void {
@@ -2357,6 +3001,158 @@ export class ShowcaseEngine {
     this.notifyStatus('Redid world edit.');
   }
 
+  public setPrefabs(prefabs: SavedPrefab[]): void {
+    this.activePrefabs = prefabs;
+    if (this.state.selectedPrefabId && !prefabs.some((p) => p.id === this.state.selectedPrefabId)) {
+      this.disposePrefabGhost();
+    }
+  }
+
+  public clearSelection(): void {
+    this.selectedPropIds.clear();
+    this.clearSelectionVisualsOnly();
+    this.emitSelectionChange();
+  }
+
+  public duplicateSelection(): void {
+    if (this.selectedPropIds.size === 0) return;
+    const selected = this.placedProps.filter((p) => this.selectedPropIds.has(p.record.id));
+    if (this.placedProps.length + selected.length > MAX_SAVED_PROPS) {
+      this.notifyStatus(`Prop limit reached (${MAX_SAVED_PROPS}).`);
+      return;
+    }
+    const before = this.captureUndoSnapshot();
+    this.undoStack.push(before);
+    const nextSelected = new Set<string>();
+    for (const src of selected) {
+      const def = getModularAssetDef(src.record.assetId);
+      if (!def || def.kind !== 'prop') continue;
+      this.propCounter += 1;
+      const rec: SavedPropRecord = {
+        ...this.clonePropRecord(src.record),
+        id: `prop-${this.propCounter}-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+        x: src.record.x + 1.0,
+        z: src.record.z + 1.0,
+      };
+      const built = buildModularProp(def.id, this.uniforms, rec.seed, rec.openings ?? [], Boolean(rec.isOpen));
+      this.attachContactShadow(built, def);
+      built.group.position.set(rec.x, rec.y, rec.z);
+      built.group.rotation.y = rec.rotationY;
+      const gScale = computeGrowthScaleFactor(def.id, this.state.growthStage);
+      built.group.scale.setScalar(rec.scale * gScale * 0.4);
+      built.group.userData.propId = rec.id;
+      built.group.traverse((c) => {
+        c.userData.propId = rec.id;
+      });
+      this.propsGroup.add(built.group);
+      this.placedProps.push({ record: rec, built, popAge: 0 });
+      nextSelected.add(rec.id);
+    }
+    this.selectedPropIds.clear();
+    nextSelected.forEach((id) => this.selectedPropIds.add(id));
+    this.hasUnsavedChanges = true;
+    this.syncCollidersAndSmoke();
+    this.syncSelectionHighlights();
+    this.emitSelectionChange();
+    this.emitWorldStats();
+    this.notifyStatus(`Duplicated ${nextSelected.size} item(s).`);
+  }
+
+  public deleteSelection(): void {
+    if (this.selectedPropIds.size === 0) return;
+    const before = this.captureUndoSnapshot();
+    this.undoStack.push(before);
+    let count = 0;
+    for (let i = this.placedProps.length - 1; i >= 0; i--) {
+      const p = this.placedProps[i];
+      if (!this.selectedPropIds.has(p.record.id)) continue;
+      this.propsGroup.remove(p.built.group);
+      this.disposeObjectTree(p.built.group);
+      this.placedProps.splice(i, 1);
+      count++;
+    }
+    this.selectedPropIds.clear();
+    this.clearSelectionVisualsOnly();
+    this.hasUnsavedChanges = true;
+    this.syncCollidersAndSmoke();
+    this.emitSelectionChange();
+    this.emitWorldStats();
+    this.notifyStatus(`Deleted ${count} item(s).`);
+  }
+
+  public rotateSelection(dir: -1 | 1): void {
+    if (this.selectedPropIds.size === 0) return;
+    const before = this.captureUndoSnapshot();
+    this.undoStack.push(before);
+    for (const id of this.selectedPropIds) {
+      const p = this.placedProps.find((x) => x.record.id === id);
+      if (!p) continue;
+      p.record.rotationY = stepPropRotation(p.record.rotationY, dir, this.state.snapEnabled);
+      p.built.group.rotation.y = p.record.rotationY;
+    }
+    this.hasUnsavedChanges = true;
+    this.syncSelectionHighlights();
+    this.syncCollidersAndSmoke();
+    this.emitWorldStats();
+  }
+
+  public scaleSelection(delta: number): void {
+    if (this.selectedPropIds.size === 0) return;
+    const before = this.captureUndoSnapshot();
+    this.undoStack.push(before);
+    for (const id of this.selectedPropIds) {
+      const p = this.placedProps.find((x) => x.record.id === id);
+      if (!p) continue;
+      p.record.scale = clampPropScale(p.record.scale + delta);
+      const gScale = computeGrowthScaleFactor(p.record.assetId as ModularAssetId, this.state.growthStage);
+      p.built.group.scale.setScalar(p.record.scale * gScale);
+    }
+    this.hasUnsavedChanges = true;
+    this.syncSelectionHighlights();
+    this.syncCollidersAndSmoke();
+    this.emitWorldStats();
+  }
+
+  public nudgeSelection(dx: number, dz: number): void {
+    if (this.selectedPropIds.size === 0) return;
+    const before = this.captureUndoSnapshot();
+    this.undoStack.push(before);
+    for (const id of this.selectedPropIds) {
+      const p = this.placedProps.find((x) => x.record.id === id);
+      if (!p) continue;
+      const oldY = this.deformer.heightAt(p.record.x, p.record.z);
+      p.record.x += dx;
+      p.record.z += dz;
+      const newY = this.deformer.heightAt(p.record.x, p.record.z);
+      p.record.y += newY - oldY;
+      p.built.group.position.set(p.record.x, p.record.y, p.record.z);
+    }
+    this.hasUnsavedChanges = true;
+    this.syncSelectionHighlights();
+    this.syncCollidersAndSmoke();
+    this.emitWorldStats();
+  }
+
+  public eyedropSelection(): void {
+    if (this.selectedPropIds.size === 0) return;
+    const firstId = this.selectedPropIds.values().next().value;
+    const p = this.placedProps.find((x) => x.record.id === firstId);
+    if (!p) return;
+    const def = getModularAssetDef(p.record.assetId);
+    if (!def) return;
+    this.buildRotationY = p.record.rotationY;
+    this.callbacks.onEyedropAsset?.(def.id, p.record.scale);
+    this.notifyStatus(`Eyedropped ${def.label}.`);
+  }
+
+  public saveSelectionAsPrefab(name: string): SavedPrefab | null {
+    const selected = this.placedProps
+      .filter((p) => this.selectedPropIds.has(p.record.id))
+      .map((p) => ({ ...p.record, assetId: p.record.assetId as ModularAssetId }));
+    if (selected.length === 0) return null;
+    return createPrefabFromProps(name, selected);
+  }
+
   public rotateBuildPreview(deltaRad: number): void {
     this.buildRotationY += deltaRad;
     if (this.ghostGroup) {
@@ -2589,6 +3385,10 @@ export class ShowcaseEngine {
     const prevSculpt = this.state.sculptMode;
     const prevBuildChoice = this.state.buildChoice;
     const prevAssetId = this.state.selectedAssetId;
+    const prevPrefabId = this.state.selectedPrefabId;
+    const prevMood = this.state.mood;
+    const prevSeason = this.state.season;
+    const prevTimeOfDay = this.state.timeOfDay;
 
     this.state = {
       ...this.state,
@@ -2599,7 +3399,9 @@ export class ShowcaseEngine {
     if (
       (next.tool && next.tool !== prevTool) ||
       (next.sculptMode && next.sculptMode !== prevSculpt) ||
-      (next.navigationMode && next.navigationMode !== prevNav)
+      (next.navigationMode && next.navigationMode !== prevNav) ||
+      (next.selectedAssetId && next.selectedAssetId !== prevAssetId) ||
+      (next.selectedPrefabId !== undefined && next.selectedPrefabId !== prevPrefabId)
     ) {
       if (this.state.tool !== 'build' && this.bridgeAnchor) {
         this.cancelBridgeStart();
@@ -2609,7 +3411,8 @@ export class ShowcaseEngine {
 
     if (
       (next.buildChoice && next.buildChoice !== prevBuildChoice) ||
-      (next.selectedAssetId && next.selectedAssetId !== prevAssetId)
+      (next.selectedAssetId && next.selectedAssetId !== prevAssetId) ||
+      (next.selectedPrefabId !== undefined && next.selectedPrefabId !== prevPrefabId)
     ) {
       if (next.buildChoice !== 'bridge' && this.bridgeAnchor) {
         this.cancelBridgeStart();
@@ -2617,8 +3420,10 @@ export class ShowcaseEngine {
       this.disposeBuildingGhost();
       this.disposeBridgeGhost();
       this.disposePropGhost();
+      this.disposePrefabGhost();
       this.hidePropPreview();
-      if (this.state.tool === 'build' && this.lastHoverWorldPos) {
+      this.clearDragDrawGhosts();
+      if (this.state.tool === 'build' && !this.state.selectedPrefabId && this.lastHoverWorldPos) {
         const assetDef = getModularAssetDef(this.state.selectedAssetId);
         if (!assetDef || (assetDef.kind !== 'prop' && assetDef.kind !== 'carve')) {
           this.updateBuildPreviewAt(this.lastHoverWorldPos);
@@ -2628,6 +3433,9 @@ export class ShowcaseEngine {
 
     if (this.propGhostGroup && next.propScale !== undefined) {
       this.propGhostGroup.scale.setScalar(this.state.propScale);
+    }
+    if (this.prefabGhostGroup && next.propScale !== undefined) {
+      this.prefabGhostGroup.scale.setScalar(this.state.propScale);
     }
 
     // Switch cleanly between Orbit Mode and 3rd-Person POV Mode
@@ -2667,11 +3475,26 @@ export class ShowcaseEngine {
     if (next.audioEnabled !== undefined && next.audioEnabled !== prevAudio) {
       this.audio.setEnabled(next.audioEnabled);
     }
+
+    if (
+      (next.mood && next.mood !== prevMood) ||
+      (next.season && next.season !== prevSeason) ||
+      (next.timeOfDay !== undefined && next.timeOfDay !== prevTimeOfDay)
+    ) {
+      this.applyAtmosphereTarget(0.88);
+    }
   }
 
   private applyAtmosphereTarget(blend: number): void {
-    const preset = LIGHTING_PRESETS[this.state.mood];
-    const dir = sunDirectionFromAngles(this.state.sunElevation, preset.sunAzimuthDeg);
+    const basePreset =
+      this.state.timeOfDay !== null
+        ? interpolateTimeOfDayPreset(this.state.timeOfDay)
+        : LIGHTING_PRESETS[this.state.mood];
+    const season = SEASON_PRESETS[this.state.season];
+    const activeElev =
+      this.state.timeOfDay !== null ? basePreset.sunElevationDeg : this.state.sunElevation;
+    const dir = sunDirectionFromAngles(activeElev, basePreset.sunAzimuthDeg);
+    const preset = basePreset;
 
     _sunVec.set(dir.x, dir.y, dir.z);
     this.uniforms.uSunDir.value.lerp(_sunVec, blend).normalize();
@@ -2679,9 +3502,9 @@ export class ShowcaseEngine {
 
     // Smooth low-sun atmospheric curve: when Sun Elevation drops below 22°, warm the sky/sun
     // and lift hemisphere fill & window/lighthouse glow so the world stays luminous — NEVER black!
-    const lowSunWarmth = THREE.MathUtils.clamp((22 - this.state.sunElevation) / 18, 0, 1);
+    const lowSunWarmth = THREE.MathUtils.clamp((22 - activeElev) / 18, 0, 1);
     const noonLowBoost =
-      this.state.mood === 'noon' ? lowSunWarmth : this.state.mood === 'storm' ? lowSunWarmth * 0.35 : 0;
+      preset.id === 'noon' ? lowSunWarmth : preset.id === 'storm' ? lowSunWarmth * 0.35 : 0;
     this.uniforms.uLowSunWarmth.value = THREE.MathUtils.lerp(
       this.uniforms.uLowSunWarmth.value,
       lowSunWarmth,
@@ -2697,18 +3520,25 @@ export class ShowcaseEngine {
       target.lerp(_tmpColor, blend);
     };
 
+    const seasonMix = this.state.season === 'summer' ? 0 : 0.62;
     lerpUniformColor(this.uniforms.uSunColor.value, preset.sunColor, '#ffba73', noonLowBoost * 0.72);
     lerpUniformColor(this.uniforms.uSkyZenith.value, preset.skyZenith, '#294085', noonLowBoost * 0.58);
     lerpUniformColor(this.uniforms.uSkyMid.value, preset.skyMid, '#7a75b8', noonLowBoost * 0.52);
     lerpUniformColor(this.uniforms.uSkyHorizon.value, preset.skyHorizon, '#ffc994', noonLowBoost * 0.78);
-    lerpUniformColor(this.uniforms.uFogColor.value, preset.fogColor, '#edb898', noonLowBoost * 0.65);
+    lerpUniformColor(this.uniforms.uFogColor.value, preset.fogColor, season.fogTint, seasonMix * 0.55);
     lerpUniformColor(this.uniforms.uCloudLight.value, preset.cloudLightColor, '#ffe6cc', noonLowBoost * 0.65);
     lerpUniformColor(this.uniforms.uCloudShadow.value, preset.cloudShadowColor, '#9982ba', noonLowBoost * 0.45);
     lerpUniformColor(this.uniforms.uShadowTint.value, preset.shadowTint, '#634b8f', lowSunWarmth * 0.35);
-    lerpUniformColor(this.uniforms.uGrassSunTint.value, preset.grassSunTint, '#ebd062', noonLowBoost * 0.48);
-    lerpUniformColor(this.uniforms.uGrassShadowTint.value, preset.grassShadowTint, '#4d4885', lowSunWarmth * 0.35);
+    lerpUniformColor(this.uniforms.uGrassSunTint.value, preset.grassSunTint, season.grassSunTint, seasonMix);
+    lerpUniformColor(this.uniforms.uGrassShadowTint.value, preset.grassShadowTint, season.grassShadowTint, seasonMix);
     lerpUniformColor(this.uniforms.uWaterShallow.value, preset.waterShallow, '#62c8c2', noonLowBoost * 0.35);
     lerpUniformColor(this.uniforms.uWaterDeep.value, preset.waterDeep, '#2d4c8f', noonLowBoost * 0.35);
+    this.uniforms.uSeasonLeafTint.value.lerp(_tmpColor.set(season.leafTint), blend);
+    this.uniforms.uSeasonSnow.value = THREE.MathUtils.lerp(
+      this.uniforms.uSeasonSnow.value,
+      season.snowFactor,
+      blend
+    );
 
     this.sunLight.color.copy(this.uniforms.uSunColor.value);
     const targetSunInt = preset.sunIntensity * (1.0 + lowSunWarmth * 0.14);
@@ -2800,10 +3630,13 @@ export class ShowcaseEngine {
 
     this.uniforms.uTime.value = this.elapsed;
 
-    const blend = 1 - Math.exp(-3.6 * dt);
+    const blend = Math.min(1, 1 - Math.exp(-6.5 * dt));
     this.applyAtmosphereTarget(blend);
 
-    const preset = LIGHTING_PRESETS[this.state.mood];
+    const preset =
+      this.state.timeOfDay !== null
+        ? interpolateTimeOfDayPreset(this.state.timeOfDay)
+        : LIGHTING_PRESETS[this.state.mood];
     this.uniforms.uLightningFlash.value = 0;
     this.uniforms.uSheetLightningFlash.value = 0;
     const lowSunComp = this.uniforms.uLowSunWarmth.value * 0.03;
@@ -2905,7 +3738,7 @@ export class ShowcaseEngine {
     for (const item of this.placedBuildings) {
       item.built.update(this.elapsed, dt, wind);
     }
-    // Update placed modular props (wind sway, campfire flicker, door swing, and crisp <160ms drop-pop bounce)
+    // Update placed modular props (wind sway, campfire flicker, door swing, growth stage & drop-pop bounce)
     for (const p of this.placedProps) {
       p.built.update(this.elapsed, wind);
       if (p.built.doorPivots && p.built.doorPivots.length > 0) {
@@ -2915,14 +3748,14 @@ export class ShowcaseEngine {
           pivot.rotation.y += (targetAngle - pivot.rotation.y) * swing;
         }
       }
+      const gScale = computeGrowthScaleFactor(p.record.assetId as ModularAssetId, this.state.growthStage);
       if (p.popAge < 1) {
         p.popAge = Math.min(1, p.popAge + dt / 0.16);
         const t = p.popAge;
         const overshoot = 1 - Math.pow(1 - t, 3) + Math.sin(t * Math.PI) * 0.12 * (1 - t);
-        p.built.group.scale.setScalar(p.record.scale * overshoot);
-        if (p.popAge >= 1) {
-          p.built.group.scale.setScalar(p.record.scale);
-        }
+        p.built.group.scale.setScalar(p.record.scale * gScale * overshoot);
+      } else {
+        p.built.group.scale.setScalar(p.record.scale * gScale);
       }
     }
     this.smokeSystem.update(this.elapsed, dt, wind);
